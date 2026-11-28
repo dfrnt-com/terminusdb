@@ -212,6 +212,9 @@ describe('rebase-conflict-resolution', function () {
     expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
     expect(doc.body.label).to.equal('main label')
+    const unrelated = await request(agent.get(`/api/document/admin/${local}/local/branch/other?graph_type=schema&id=Unrelated`))
+    expect(unrelated.status, `schema status: ${JSON.stringify(unrelated.body)}`).to.equal(200)
+    expect(unrelated.body['@id']).to.equal('Unrelated')
   })
 
   it('keeps cardinality-one fields non-unionable under merge', async function () {
