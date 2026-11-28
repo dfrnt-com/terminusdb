@@ -57,13 +57,13 @@ merge_document_with_resolution(Schema, Prefixes, Base0, Ours0, Theirs0, Winner, 
     normalize_document(Schema, Prefixes, Base0, Base),
     normalize_document(Schema, Prefixes, Ours0, Ours),
     normalize_document(Schema, Prefixes, Theirs0, Theirs),
-    top_id(Ours, OursId),
-    top_id(Theirs, TheirsId),
-    top_id(Base, BaseId),
-    (   nonvar(OursId) -> TopId = OursId
-    ;   nonvar(TheirsId) -> TopId = TheirsId
-    ;   TopId = BaseId
-    ),
+    (   top_id(Ours, TopId)
+    ->  true
+    ;   top_id(Theirs, TopId)
+    ->  true
+    ;   top_id(Base, TopId)
+    ->  true
+    ;   true),
     catch(
         merge_value(Schema, Prefixes, unknown, Base, Ours, Theirs, Winner, [], Result0, Events),
         error(rebase_merge_conflict(_, Path, B, O, T), _),
@@ -88,7 +88,6 @@ resolve_merge_conflict(_Winner, Base, Ours, Theirs, Path, B, O, T, _Result, _Eve
     throw(error(rebase_merge_conflict(Id, Path, B, O, T), _)).
 
 top_id(Doc, Id) :- is_dict(Doc), get_dict('@id', Doc, Id), !.
-top_id(_, _).
 
 % merge_value(+Schema, +Prefixes, +Type, +Base, +Ours, +Theirs, +Winner, +Path, -Result, -Events) is det.
 merge_value(Schema, Prefixes, Type, Base, Ours, Theirs, Winner, Path, Result, Events) :-
@@ -244,15 +243,15 @@ linked_frame_id(Schema, Prefixes, Dict, Id) :-
 strip_nested_ids(Schema, Prefixes, Doc, Result) :-
     is_dict(Doc), !,
     dict_pairs(Doc, Tag, Pairs),
-    maplist(strip_nested_pair_top(Schema, Prefixes), Pairs, Stripped),
+    maplist(strip_nested_pair_top(Schema, Prefixes, Doc), Pairs, Stripped),
     dict_pairs(Result, Tag, Stripped).
 strip_nested_ids(Schema, Prefixes, Value, New) :-
     is_list(Value), !, maplist(strip_nested_ids(Schema, Prefixes), Value, New).
 strip_nested_ids(_, _, Value, Value).
 
-strip_nested_pair_top(_, _, '@id'-Value, ('@id'-Value)) :- !.
-strip_nested_pair_top(Schema, Prefixes, Key-Value, Key-New) :-
-    strip_ids_deep(Schema, Prefixes, Value, New).
+strip_nested_pair_top(_, _, _, '@id'-Value, ('@id'-Value)) :- !.
+strip_nested_pair_top(Schema, Prefixes, Parent, Key-Value, Key-New) :-
+    strip_ids_deep_pair(Schema, Prefixes, Parent, Key-Value, Key-New).
 
 strip_ids_deep(Schema, Prefixes, Value, New) :-
     is_dict(Value), !,
@@ -260,7 +259,7 @@ strip_ids_deep(Schema, Prefixes, Value, New) :-
     (   subdocument_frame(Schema, Prefixes, Value)
     ->  exclude(id_pair, Pairs, Kept)
     ;   Kept = Pairs),
-    maplist(strip_ids_deep_pair(Schema, Prefixes), Kept, Stripped),
+    maplist(strip_ids_deep_pair(Schema, Prefixes, Value), Kept, Stripped),
     dict_pairs(New, Tag, Stripped).
 
 strip_ids_deep(Schema, Prefixes, Value, New) :-
@@ -275,8 +274,15 @@ subdocument_frame(Schema, Prefixes, Dict) :-
 
 id_pair('@id'-_).
 
-strip_ids_deep_pair(Schema, Prefixes, Key-Value, Key-New) :-
-    strip_ids_deep(Schema, Prefixes, Value, New).
+strip_ids_deep_pair(Schema, Prefixes, Parent, Key-Value, Key-New) :-
+    strip_ids_deep(Schema, Prefixes, Value, New0),
+    (   property_type(Schema, Prefixes, Parent, Key, Type),
+        set_type(Type)
+    ->  sort(New0, New)
+    ;   New = New0).
+
+set_type(optional(Type)) :- !, set_type(Type).
+set_type(Type) :- nonvar(Type), Type =.. [set|_].
 
 % element_key(+Schema, +Prefixes, +Element, -Key) is det.
 %
