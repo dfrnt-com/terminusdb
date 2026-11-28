@@ -6,6 +6,7 @@
               document_history_entries/5,
               enrich_entry/7,
               changed_document_id/2,
+              commit_change_buckets/5,
               commits_changed_id/5,
               commit_info_dict/3
           ]).
@@ -149,6 +150,18 @@ commit_graph_layer(Context, Commit_Id, Type, Layer) :-
     storage(Store),
     store_id_layer(Store, Layer_Id, Layer).
 
+%% effective_commit_graph_layer(+Context, +Commit_Id, +Type, -Layer)
+%
+%  A commit references only the graphs it wrote; the effective graph state
+%  otherwise lives on the nearest ancestor that wrote that graph.
+effective_commit_graph_layer(Context, Commit_Id, Type, Layer) :-
+    (   commit_graph_layer(Context, Commit_Id, Type, Layer)
+    ->  true
+    ;   commit_id_uri(Context, Commit_Id, Commit_Uri),
+        commit_uri_to_parent_uri(Context, Commit_Uri, Parent_Uri),
+        commit_id_uri(Context, Parent_Id, Parent_Uri),
+        effective_commit_graph_layer(Context, Parent_Id, Type, Layer)).
+
 %% squashed_delta_transaction(+Context, +Branch_Descriptor, +Base_Layer,
 %%                            +Head_Commit_Id, -Transaction)
 %
@@ -157,8 +170,11 @@ commit_graph_layer(Context, Commit_Id, Type, Layer) :-
 %  segment — and wrap it as a transaction object with the head's schema.
 squashed_delta_transaction(Context, Branch_Descriptor, Base_Layer,
                            Head_Commit_Id, Transaction) :-
-    commit_graph_layer(Context, Head_Commit_Id, instance, Head_Layer),
-    commit_graph_layer(Context, Head_Commit_Id, schema, Schema_Layer),
+    effective_commit_graph_layer(Context, Head_Commit_Id, instance, Head_Layer),
+    (   effective_commit_graph_layer(Context, Head_Commit_Id, schema, Schema_Layer),
+        open_read_write_obj(Schema_Layer, Schema_Object, [], _)
+    ->  Schema_Objects = [Schema_Object]
+    ;   Schema_Objects = []),
     % A base commit with no instance layer gives squash_upto no anchor —
     % the whole head segment then squashes to the bottom, which is the
     % base→head delta anyway since nothing existed instance-wise at base.
@@ -166,12 +182,41 @@ squashed_delta_transaction(Context, Branch_Descriptor, Base_Layer,
     ->  squash(Head_Layer, Delta_Layer)
     ;   squash_upto(Head_Layer, Base_Layer, Delta_Layer)),
     open_read_write_obj(Delta_Layer, Delta_Object, [], _),
-    open_read_write_obj(Schema_Layer, Schema_Object, [], _),
     Transaction = transaction_object{
                       descriptor: Branch_Descriptor,
                       instance_objects: [Delta_Object],
-                      schema_objects: [Schema_Object],
+                      schema_objects: Schema_Objects,
                       inference_objects: [] }.
+
+%% commit_change_buckets(+Repo_Context, +Branch_Descriptor, +Base_Commit_Id,
+%%                       +Head_Commit_Id, -Buckets) is det.
+%
+%  Buckets is buckets(Added, Changed, Removed), each a sorted list of
+%  document ids netted across the whole base-to-head segment. The squashed
+%  layer cancels writes that later commits undo, so added-then-removed
+%  appears in no bucket and changed-then-removed appears only in Removed.
+commit_change_buckets(Repo_Context, Branch_Descriptor, Base_Commit_Id,
+                      Head_Commit_Id, buckets(Added, Changed, Removed)) :-
+    (   Base_Commit_Id == none
+    ->  Base_Layer = none
+    ;   effective_commit_graph_layer(Repo_Context, Base_Commit_Id, instance, Base_Layer0)
+    ->  Base_Layer = Base_Layer0
+    ;   Base_Layer = none),
+    (   squashed_delta_transaction(Repo_Context, Branch_Descriptor, Base_Layer,
+                                   Head_Commit_Id, Delta_Transaction),
+        '$changes':collect_changed_documents(Delta_Transaction,
+                                             Added_Strings, Changed_Strings,
+                                             Deleted_Strings)
+    ->  true
+    ;   Added_Strings = [],
+        Changed_Strings = [],
+        Deleted_Strings = []),
+    maplist(atom_string, Added_Unsorted, Added_Strings),
+    maplist(atom_string, Changed_Unsorted, Changed_Strings),
+    maplist(atom_string, Removed_Unsorted, Deleted_Strings),
+    sort(Added_Unsorted, Added),
+    sort(Changed_Unsorted, Changed),
+    sort(Removed_Unsorted, Removed).
 
 %% delta_changed_id(+Transaction, +Options, -Changed)
 %

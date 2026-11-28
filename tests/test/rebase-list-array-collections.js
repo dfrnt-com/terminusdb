@@ -101,6 +101,7 @@ describe('rebase-list-array-collections', function () {
     const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
       rebase_from: `admin/${local}/local/branch/main`,
       author: 'a',
+      conflict_resolution: 'merge',
     }))
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
     return { rebase, doc }
@@ -186,6 +187,33 @@ describe('rebase-list-array-collections', function () {
   // touches List cells the whole document merges three-way, and an element
   // ours removed from the Set must stay removed even though theirs added
   // others to it.
+  it('Set converges identical subdocuments written in different orders', async function () {
+    this.timeout(60000)
+    const suffix = `set-order-${Math.random().toString(36).slice(2, 8)}`
+    const local = dbName + '-' + suffix
+    await request(agent.post('/api/db/admin/' + local).send({ label: suffix }))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=schema&graph_type=schema`).send(schemaFor('Set')))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=base`).send(baseDoc()))
+    await request(agent.post(`/api/branch/admin/${local}/local/branch/other`).send({
+      origin: `admin/${local}/local/branch/main`,
+    }))
+    await request(agent.put(`/api/document/admin/${local}/local/branch/other?author=a&message=other`).send({
+      ...baseDoc(),
+      variants: [variant('R', 20), variant('B', 20)],
+    }))
+    await request(agent.put(`/api/document/admin/${local}/local/branch/main?author=a&message=main`).send({
+      ...baseDoc(),
+      variants: [variant('B', 20), variant('R', 20)],
+    }))
+    const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
+      rebase_from: `admin/${local}/local/branch/main`,
+      author: 'a',
+    }))
+    expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
+    expect(skus(doc).sort()).to.deep.equal(['B', 'R'])
+  })
+
   it('mixed List and Set: ours removes a Set element, theirs adds one', async function () {
     this.timeout(60000)
     const suffix = `mixed-${Math.random().toString(36).slice(2, 8)}`
@@ -315,6 +343,7 @@ describe('rebase-list-array-collections', function () {
     const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
       rebase_from: `admin/${local}/local/branch/main`,
       author: 'a',
+      conflict_resolution: 'merge',
     }))
     expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
@@ -414,6 +443,7 @@ describe('rebase-list-array-collections', function () {
     const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
       rebase_from: `admin/${local}/local/branch/main`,
       author: 'a',
+      conflict_resolution: 'merge',
     }))
     expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))

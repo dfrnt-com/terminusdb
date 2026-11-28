@@ -10,6 +10,7 @@
 :- use_module(library(plunit)).
 :- use_module(library(lists)).
 :- use_module(library(option)).
+:- use_module(library(ordsets)).
 
 :- use_module(core(util)).
 :- use_module(core(account)).
@@ -29,7 +30,7 @@
                   normalize_conflict_resolution/4,
                   resolution_winner/3
               ]).
-:- use_module(core(document/history), [changed_document_id/2]).
+:- use_module(core(document/history), [changed_document_id/2, commit_change_buckets/5]).
 :- use_module(core(document/commit_queue), [
                   enqueue_commit/2
               ]).
@@ -99,10 +100,10 @@ make_validation_object_appear_as_changed(Validation_Object, New_Validation_Objec
 
     New_Validation_Object = (Validation_Object.put(Objects)).
 
-apply_commit_chain(Our_Repo_Context, _Their_Repo_Context, Us_Commit_Uri, _Author, _Auth_Object, _Resolution, [], [], Us_Commit_Uri, Our_Repo_Context, []) :-
+apply_commit_chain(Our_Repo_Context, _Their_Repo_Context, Us_Commit_Uri, _Author, _Auth_Object, _Resolution, _Document_Plans, [], [], Us_Commit_Uri, Our_Repo_Context, []) :-
     !,
     true.
-apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, Auth_Object, Resolution, [Their_Commit_Id|Their_Commit_Ids], [Strategy|Strategies], Final_Commit_Uri, Return_Context, [Report|Reports]) :-
+apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, Auth_Object, Resolution, Document_Plans, [Their_Commit_Id|Their_Commit_Ids], [Strategy|Strategies], Final_Commit_Uri, Return_Context, [Report|Reports]) :-
     Report0 = report{
                   '@type' : "api:RebaseReport",
                   'api:origin_commit': Their_Commit_Id,
@@ -111,7 +112,7 @@ apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, 
               },
     % apply the commit
     commit_id_uri(Their_Repo_Context, Their_Commit_Id, Their_Commit_Uri), % we are renaming, Commit_Uri -> Their_Commit_Uri
-    rebase_apply_commit(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, New_Commit_Id, New_Commit_Uri, Resolution_Reports),
+    rebase_apply_commit(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, New_Commit_Id, New_Commit_Uri, Resolution_Reports),
     (   Resolution_Reports = []
     ->  Report = Report0
     ;   put_dict('api:resolution_report', Report0, Resolution_Reports, Report)),
@@ -182,22 +183,29 @@ apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, 
             Applied_Commit_Ids = [New_Commit_Id, New_Commit_Id2])
     ),
 
-    apply_commit_chain(Our_Repo_Context3, Their_Repo_Context, New_Commit_Uri2, Author, Auth_Object, Resolution, Their_Commit_Ids, Strategies, Final_Commit_Uri, Return_Context, Reports).
+    apply_commit_chain(Our_Repo_Context3, Their_Repo_Context, New_Commit_Uri2, Author, Auth_Object, Resolution, Document_Plans, Their_Commit_Ids, Strategies, Final_Commit_Uri, Return_Context, Reports).
 
-% rebase_apply_commit(+Our_Repo_Context, +Their_Repo_Context, +Us_Commit_Uri, +Their_Commit_Id, +Their_Commit_Uri, +Author, +Resolution, -New_Commit_Id, -New_Commit_Uri, -Resolution_Reports) is det.
+% rebase_apply_commit(+Our_Repo_Context, +Their_Repo_Context, +Us_Commit_Uri, +Their_Commit_Id, +Their_Commit_Uri, +Author, +Resolution, +Document_Plans, -New_Commit_Id, -New_Commit_Uri, -Resolution_Reports) is det.
 %
 % Document commits merge each affected document three-way because raw triple
 % replay cannot distinguish a clean replay from a divergent write. Commits
 % without document changes or with schema changes replay as raw triple deltas;
 % schema migrations are already encoded against the schema they carry.
-rebase_apply_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
+rebase_apply_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_query_context(Us_Repo_Context, Their_Commit_Id, Their_Transaction, Their_Context),
-    (   commit_instance_layer(Their_Repo_Context, Their_Commit_Uri, Their_Layer),
+    (   Document_Plans \== [],
+        commit_instance_layer(Their_Repo_Context, Their_Commit_Uri, Their_Layer),
         \+ segment_writes_schema(Their_Repo_Context, [Their_Commit_Id]),
-        mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set)
-    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
+        mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set),
+        roots_include_document_plan(Roots, Document_Plans)
+    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
     ;   apply_commit_on_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, Author, New_Commit_Id, New_Commit_Uri),
         Resolution_Reports = []).
+
+roots_include_document_plan(Roots, Document_Plans) :-
+    member(Root, Roots),
+    memberchk(document_plan(Root, _, _), Document_Plans),
+    !.
 
 commit_instance_layer(Askable, Commit_Uri, Layer) :-
     layer_uri_for_commit(Askable, Commit_Uri, instance, Layer_Uri),
@@ -328,7 +336,7 @@ dfs_cells_all(Map, Cell_Set, [Object|Objects], Visited_In, Found_In, Visited_Out
     dfs_cells(Map, Cell_Set, Object, Visited_In, Found_In, Visited1, Found1),
     dfs_cells_all(Map, Cell_Set, Objects, Visited1, Found1, Visited_Out, Found_Out).
 
-apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
+apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_id_to_metadata(Their_Repo_Context, Their_Commit_Id, _Their_Author, Message, _Their_Timestamp),
     Commit_Info = commit_info{author: Author, message: Message,
                               merge_source: _{operation: rebase,
@@ -341,26 +349,28 @@ apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
     commit_query_context(Us_Repo_Context, Us_Commit_Id, Head_Transaction, Head_Context),
     database_schema(Head_Transaction, Schema),
     database_prefixes(Head_Context, Prefixes),
-    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Roots, Action), Actions),
+    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Roots, Action), Actions),
     actions_resolution_reports(Actions, Resolution_Reports),
     apply_layer_change(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, schema, Schema_Layer_Uri),
     build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
     insert_child_commit_object(Us_Repo_Context, Us_Commit_Uri, Schema_Layer_Uri, Instance_Layer_Uri, Commit_Info, New_Commit_Id, New_Commit_Uri).
 
-% merged_document_action(+Base_Context, +Their_Context, +Head_Context, +Schema, +Prefixes, +Resolution, +Roots, -Action) is nondet.
+% merged_document_action(+Base_Context, +Their_Context, +Head_Context, +Schema, +Prefixes, +Resolution, +Document_Plans, +Roots, -Action) is nondet.
 %
 % Action is doc(Id, Merged, Kind, ResolutionReports) with Kind in
 % delete/insert/replace/none. A none action carries no write but can carry a
 % resolution report when the caller-selected outcome is the existing state.
-merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Roots, Action) :-
+merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Roots, Action) :-
     member(Root, Roots),
     get_document_maybe(Head_Context, Root, OursDoc),
     get_document_maybe(Their_Context, Root, TheirsDoc),
     (   Base_Context == none
     ->  BaseDoc = missing
     ;   get_document_maybe(Base_Context, Root, BaseDoc)),
-    resolution_winner(Resolution, Root, Winner),
-    merge_document_with_resolution(Schema, Prefixes, BaseDoc, OursDoc, TheirsDoc, Winner, Merged, Events),
+    (   memberchk(document_plan(Root, Merged, Events), Document_Plans)
+    ->  true
+    ;   resolution_winner(Resolution, Root, Winner),
+        merge_document_with_resolution(Schema, Prefixes, BaseDoc, OursDoc, TheirsDoc, Winner, Merged, Events)),
     (   Merged == missing, OursDoc == missing
     ->  Kind = none
     ;   is_dict(Merged), is_dict(OursDoc),
@@ -477,6 +487,165 @@ segment_writes_schema(Repo_Context, Commit_Ids) :-
     ->  \+ layer_uri_for_commit(Repo_Context, Parent_Uri, schema, Schema_Uri)
     ;   true),
     !.
+
+% rebase_conflict_plans(+Our_Repo_Context, +Their_Repo_Context,
+%   +Our_Branch_Descriptor, +Their_Ref_Descriptor, +Original_Our_Head,
+%   +Their_Commit_Id, +Optional_Common_Commit_Id, +Our_Branch_History,
+%   +Their_Branch_History, +Resolution, -Plans) is det.
+%
+% Strict rebase semantics are net semantics: commits can rewrite or undo a
+% document several times, but only the side's endpoint decides whether the
+% other side wrote the same document divergently. The id buckets screen the
+% common non-intersecting case without materializing a document.
+rebase_conflict_plans(Our_Repo_Context, Their_Repo_Context,
+                      Our_Branch_Descriptor, Their_Ref_Descriptor,
+                      Original_Our_Head, Their_Commit_Id,
+                      Optional_Common_Commit_Id,
+                      Our_Branch_History, Their_Branch_History,
+                      Resolution, Plans) :-
+    (   (   Original_Our_Head = none
+        ;   Our_Branch_History = []
+        ;   Their_Branch_History = [])
+    ->  Plans = []
+    ;   Original_Our_Head = some(Our_Commit_Id),
+        (   Optional_Common_Commit_Id = some(Base_Commit_Id)
+        ->  true
+        ;   Base_Commit_Id = none),
+        commit_change_buckets(Our_Repo_Context, Our_Branch_Descriptor,
+                              Base_Commit_Id, Our_Commit_Id, Our_Buckets),
+        commit_change_buckets(Their_Repo_Context, Their_Ref_Descriptor,
+                              Base_Commit_Id, Their_Commit_Id, Their_Buckets),
+        bucket_overlaps(Our_Buckets, Their_Buckets, Bucket_Overlaps),
+        % A document whose target writes cancel inside the segment has no net bucket,
+% but replaying its transient states can still collide with a source write.
+% The per-commit scan stays at id level; only a collision materializes the
+% endpoint document.
+noop_write_overlaps(Our_Repo_Context, Our_Branch_History,
+                            Our_Buckets, Their_Buckets, Noop_Overlaps),
+        append(Bucket_Overlaps, Noop_Overlaps, Overlaps0),
+        sort(Overlaps0, Overlaps),
+        (   Overlaps = []
+        ->  Plans = []
+        ;   commit_query_context(Our_Repo_Context, Our_Commit_Id,
+                                 Our_Head_Transaction, Our_Head_Context),
+            commit_query_context(Their_Repo_Context, Their_Commit_Id,
+                                 _Their_Head_Transaction, Their_Head_Context),
+            rebase_base_context(Our_Repo_Context, Their_Repo_Context,
+                                Optional_Common_Commit_Id, Base_Context),
+            database_schema(Our_Head_Transaction, Schema),
+            database_prefixes(Our_Head_Context, Prefixes),
+            maplist(overlap_document_plan(Base_Context, Our_Head_Context,
+                                          Their_Head_Context, Schema,
+                                          Prefixes, Resolution),
+                    Overlaps, Plans))).
+
+rebase_base_context(_, _, none, none) :- !.
+rebase_base_context(Our_Repo_Context, Their_Repo_Context, some(Base_Commit_Id), Base_Context) :-
+    (   catch(commit_query_context(Our_Repo_Context, Base_Commit_Id,
+                                   _Our_Base_Transaction, Base_Context), _, fail)
+    ->  true
+    ;   commit_query_context(Their_Repo_Context, Base_Commit_Id,
+                             _Their_Base_Transaction, Base_Context)).
+
+bucket_overlaps(buckets(Our_Added, Our_Changed, Our_Removed),
+                buckets(Their_Added, Their_Changed, Their_Removed),
+                Overlaps) :-
+    findall(overlap(Id, Our_Kind, Their_Kind),
+            (   member(Our_Kind-Our_Ids,
+                       [added-Our_Added, changed-Our_Changed, removed-Our_Removed]),
+                member(Their_Kind-Their_Ids,
+                       [added-Their_Added, changed-Their_Changed, removed-Their_Removed]),
+                intersection(Our_Ids, Their_Ids, Ids),
+                member(Id, Ids)),
+            Overlaps0),
+    sort(Overlaps0, Overlaps).
+
+% A document whose target writes cancel inside the segment has no net bucket,
+% but replaying its transient states can still collide with a source write.
+% The per-commit scan stays at id level; only a collision materializes the
+% endpoint document.
+noop_write_overlaps(Our_Repo_Context, Our_Branch_History,
+                    buckets(Our_Added, Our_Changed, Our_Removed),
+                    buckets(Their_Added, Their_Changed, Their_Removed),
+                    Overlaps) :-
+    append([Their_Added, Their_Changed, Their_Removed], Their_Writes0),
+    (   Their_Writes0 == []
+    ->  Overlaps = []
+    ;   % One commit is already a net delta, so it cannot hide a cancelled write.
+        Our_Branch_History = [_]
+    ->  Overlaps = []
+    ;   commit_chain_touched_ids(Our_Repo_Context, Our_Branch_History,
+                                 Our_Touched),
+        append([Our_Added, Our_Changed, Our_Removed], Our_Net0),
+        sort(Our_Net0, Our_Net),
+        ord_subtract(Our_Touched, Our_Net, Our_Noops),
+        findall(overlap(Id, noop, Their_Kind),
+                (   member(Their_Kind-Their_Ids,
+                           [added-Their_Added, changed-Their_Changed,
+                            removed-Their_Removed]),
+                    intersection(Our_Noops, Their_Ids, Ids),
+                    member(Id, Ids)),
+                Overlaps0),
+        sort(Overlaps0, Overlaps)).
+
+commit_chain_touched_ids(_, [], []) :- !.
+commit_chain_touched_ids(Repo_Context, Commit_Ids, Touched) :-
+    findall(Id,
+            (   member(Commit_Id, Commit_Ids),
+                commit_query_context(Repo_Context, Commit_Id,
+                                     Transaction, _Context),
+                '$changes':changed_document_id(Transaction, Id_String, _),
+                atom_string(Id, Id_String)),
+            Touched0),
+    sort(Touched0, Touched).
+
+overlap_document_plan(Base_Context, Our_Head_Context, Their_Head_Context,
+                      Schema, Prefixes, Resolution,
+                      overlap(Root, Our_Kind, Their_Kind),
+                      document_plan(Root, Final_Document, Events)) :-
+    get_document_maybe(Our_Head_Context, Root, Our_Document0),
+    get_document_maybe(Their_Head_Context, Root, Their_Document0),
+    (   Base_Context == none
+    ->  Base_Document0 = missing
+    ;   get_document_maybe(Base_Context, Root, Base_Document0)),
+    normalize_document(Schema, Prefixes, Base_Document0, Base_Document),
+    normalize_document(Schema, Prefixes, Our_Document0, Our_Document),
+    normalize_document(Schema, Prefixes, Their_Document0, Their_Document),
+    (   Our_Kind == noop
+    ->  Final_Document = Their_Document,
+        Events = []
+    ;   Our_Kind == removed,
+        Their_Kind == removed
+    ->  Final_Document = missing,
+        Events = []
+    ;   Our_Kind == Their_Kind,
+        Our_Document == Their_Document
+    ->  Final_Document = Our_Document,
+        Events = []
+    ;   Our_Kind \== Their_Kind
+    ->  strict_overlap_conflict(Schema, Prefixes, Base_Document,
+                                Their_Document, Our_Document, Root)
+    ;   resolution_winner(Resolution, Root, Winner),
+        (   Winner == error
+        ->  strict_overlap_conflict(Schema, Prefixes, Base_Document,
+                                    Their_Document, Our_Document, Root)
+        ;   Winner == merge
+        ->  merge_document_with_resolution(Schema, Prefixes, Base_Document,
+                                           Their_Document, Our_Document,
+                                           merge, Final_Document, Events)
+        ;   Winner == ours
+        ->  Final_Document = Their_Document,
+            Events = [resolution([], ours)]
+        ;   Winner == theirs
+        ->  Final_Document = Our_Document,
+            Events = [resolution([], theirs)])).
+
+strict_overlap_conflict(Schema, Prefixes, Base_Document, Source_Document, Target_Document, Root) :-
+    merge_document_with_resolution(Schema, Prefixes, Base_Document,
+                                   Source_Document, Target_Document,
+                                   error, _, _),
+    document_id(Source_Document, Target_Document, Root, Id),
+    throw(error(rebase_merge_conflict(Id, [], Base_Document, Source_Document, Target_Document), _)).
 
 create_strategies([], _Strategy_Map, []).
 create_strategies([Commit_ID|Their_Branch_Path], Strategy_Map, [Strategy|Strategies]) :-
@@ -623,6 +792,13 @@ prepare_rebase_contract(System_DB, Auth, Our_Branch_Descriptor,
                                   [error, ours, theirs, merge],
                                   Resolution),
 
+    rebase_conflict_plans(Our_Repo_Context, Their_Repo_Context,
+                          Our_Branch_Descriptor, Their_Ref_Descriptor,
+                          Original_Our_Head, Their_Commit_Id,
+                          Optional_Common_Commit_Id,
+                          Our_Branch_History, Their_Branch_History,
+                          Resolution, Document_Plans),
+
     (   Our_Branch_History = []
     % yay we're done! All commits are known to us, no need to do a thing
     ->  Semifinal_Context = Our_Repo_Context2,
@@ -635,6 +811,7 @@ prepare_rebase_contract(System_DB, Auth, Our_Branch_Descriptor,
                                Author,
                                Auth,
                                Resolution,
+                               Document_Plans,
                                Our_Branch_History,
                                Strategies,
                                Final_Commit_Uri,
