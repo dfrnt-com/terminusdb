@@ -194,6 +194,26 @@ describe('rebase-conflict-resolution', function () {
     expect(doc.body.b).to.equal(2)
   })
 
+  it('does not replay inherited instance writes for schema-only commits', async function () {
+    this.timeout(60000)
+    const local = await setup(
+      'schema-only',
+      { ...base, label: 'other label' },
+      { ...base, label: 'main label' },
+    )
+    const schemaOnly = await request(agent.post(`/api/document/admin/${local}/local/branch/other?author=a&message=schema-only&graph_type=schema`).send({
+      '@type': 'Class',
+      '@id': 'Unrelated',
+      '@key': { '@type': 'Random' },
+    }))
+    expect(schemaOnly.status, `schema status: ${JSON.stringify(schemaOnly.body)}`).to.equal(200)
+
+    const result = await rebase(local, 'ours')
+    expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
+    expect(doc.body.label).to.equal('main label')
+  })
+
   it('keeps cardinality-one fields non-unionable under merge', async function () {
     this.timeout(60000)
     const local = await setup(

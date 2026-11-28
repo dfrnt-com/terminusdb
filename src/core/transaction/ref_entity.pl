@@ -938,9 +938,9 @@ apply_commit_on_commit(Us_Repo_Context, Them_Repo_Askable, Us_Commit_Uri, Them_C
                               merge_source: _{operation: rebase,
                                               commits: [Them_Commit_Uri]}},
 
-    % A commit that touched only the schema graph has no instance
-    % layer to apply — carry ours forward unchanged instead of
-    % leaving the new commit without an instance link.
+    % A commit that did not write instance data reuses its parent's layer
+    % object. That layer is inherited state, not a commit delta, so replaying
+    % it would repeat writes that have already been merged.
     (   apply_layer_change(Us_Repo_Context,Them_Repo_Askable,Us_Commit_Uri,Them_Commit_Uri,instance, Instance_Layer_Uri)
     ->  true
     ;   layer_uri_for_commit(Us_Repo_Context, Us_Commit_Uri, instance, Instance_Layer_Uri)
@@ -964,6 +964,10 @@ apply_commit_on_commit(Us_Repo_Context, Them_Repo_Askable, Us_Commit_Uri, Them_C
 apply_layer_change(Us_Repo_Context,Them_Repo_Askable,Us_Commit_Uri,Them_Commit_Uri,Type, New_Layer_Uri) :-
 
     layer_uri_for_commit(Them_Repo_Askable, Them_Commit_Uri, Type, Them_Layer_Uri),
+    (   Type == instance
+    ->  \+ unchanged_commit_layer(Them_Repo_Askable, Them_Commit_Uri, Type, Them_Layer_Uri)
+    ;   true
+    ),
     layer_id_uri(Them_Repo_Askable, Them_Layer_Id, Them_Layer_Uri),
 
     triple_store(Store),
@@ -982,6 +986,10 @@ apply_layer_change(Us_Repo_Context,Them_Repo_Askable,Us_Commit_Uri,Them_Commit_U
     store_id_layer(Store, New_Layer_Id, New_Layer),
 
     insert_layer_object(Us_Repo_Context, New_Layer_Id, New_Layer_Uri).
+
+unchanged_commit_layer(Repo_Askable, Commit_Uri, Type, Layer_Uri) :-
+    commit_uri_to_parent_uri(Repo_Askable, Commit_Uri, Parent_Uri),
+    layer_uri_for_commit(Repo_Askable, Parent_Uri, Type, Layer_Uri).
 
 :- begin_tests(commit_application).
 :- use_module(core(util/test_utils)).
