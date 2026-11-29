@@ -19,7 +19,8 @@
 :- use_module(core(document/patch)).
 :- use_module(core(document/json)).
 :- use_module(core(document/json_rdf), [is_json_document_type/1]).
-:- use_module(core(document/schema), [schema_is_subdocument/2, schema_key_descriptor/4]).
+:- use_module(core(document/schema), [schema_class_predicate_type/4, schema_is_subdocument/2,
+                                   schema_key_descriptor/4]).
 :- use_module(core(document/normalize)).
 :- use_module(core(transaction/database)).
 
@@ -155,65 +156,111 @@ strip_changed_valuehash_subdocument_ids(Context, JSON_In, JSON_Out, Stripped) :-
     query_context_transaction_objects(Context, [Transaction]),
     database_schema(Transaction, Schema),
     database_prefixes(Context, Prefixes),
-    strip_changed_valuehash_ids(Schema, Prefixes, JSON_In, JSON_Out, Stripped).
+    (   get_dict('@type', JSON_In, Type)
+    ->  true
+    ;   get_dict('@type', JSON_Out, Type)
+    ),
+    prefix_expand_schema(Type, Schema, Type_Ex),
+    strip_changed_valuehash_ids(Schema, Prefixes, Type_Ex, JSON_In, JSON_Out, Stripped).
 
-strip_changed_valuehash_ids(_Schema, _Prefixes, JSON_In, JSON_Out, JSON_Out) :-
+strip_changed_valuehash_ids(_Schema, _Prefixes, _Class, JSON_In, JSON_Out, JSON_Out) :-
     JSON_In == JSON_Out,
     !.
-strip_changed_valuehash_ids(Schema, Prefixes, JSON_In, JSON_Out, Stripped) :-
+strip_changed_valuehash_ids(Schema, Prefixes, Class, JSON_In, JSON_Out, Stripped) :-
     is_dict(JSON_In),
     is_dict(JSON_Out),
     !,
     dict_pairs(JSON_Out, json, Pairs),
-    maplist(strip_changed_valuehash_pair(Schema, Prefixes, JSON_In),
+    maplist(strip_changed_valuehash_pair(Schema, Prefixes, Class, JSON_In),
             Pairs, Stripped_Pairs),
     dict_create(Stripped0, json, Stripped_Pairs),
-    (   get_dict('@type', JSON_Out, Type),
-        prefix_expand_schema(Type, Schema, Type_Ex),
-        schema_is_subdocument(Schema, Type_Ex),
-        schema_key_descriptor(Schema, Prefixes, Type_Ex, value_hash(_))
-    ->  del_dict('@id', Stripped0, _, Stripped)
-    ;   Stripped = Stripped0
-    ).
-strip_changed_valuehash_ids(Schema, Prefixes, JSON_In, JSON_Out, Stripped) :-
+    strip_valuehash_identity(Schema, Prefixes, Stripped0, Stripped).
+strip_changed_valuehash_ids(Schema, Prefixes, Class, JSON_In, JSON_Out, Stripped) :-
     is_list(JSON_In),
     is_list(JSON_Out),
     !,
     (   length(JSON_In, Length),
         length(JSON_Out, Length)
-    ->  maplist(strip_changed_valuehash_ids(Schema, Prefixes), JSON_In, JSON_Out, Stripped)
-    ;   maplist(strip_valuehash_subdocument_ids(Schema, Prefixes), JSON_Out, Stripped)
+    ->  maplist(strip_changed_valuehash_ids(Schema, Prefixes, Class),
+                JSON_In, JSON_Out, Stripped)
+    ;   maplist(strip_valuehash_subdocument_ids(Schema, Prefixes, Class),
+                JSON_Out, Stripped)
     ).
-strip_changed_valuehash_ids(_Schema, _Prefixes, _JSON_In, JSON_Out, JSON_Out).
+strip_changed_valuehash_ids(_Schema, _Prefixes, _Class, _JSON_In, JSON_Out, JSON_Out).
 
-strip_valuehash_subdocument_ids(Schema, Prefixes, JSON_In, Stripped) :-
+strip_valuehash_subdocument_ids(Schema, Prefixes, Class, JSON_In, Stripped) :-
     is_dict(JSON_In),
     !,
     dict_pairs(JSON_In, json, Pairs),
-    maplist(strip_valuehash_subdocument_pair(Schema, Prefixes), Pairs, Stripped_Pairs),
+    maplist(strip_valuehash_subdocument_pair(Schema, Prefixes, Class),
+            Pairs, Stripped_Pairs),
     dict_create(Stripped0, json, Stripped_Pairs),
-    (   get_dict('@type', JSON_In, Type),
-        prefix_expand_schema(Type, Schema, Type_Ex),
-        schema_is_subdocument(Schema, Type_Ex),
-        schema_key_descriptor(Schema, Prefixes, Type_Ex, value_hash(_))
-    ->  del_dict('@id', Stripped0, _, Stripped)
-    ;   Stripped = Stripped0
-    ).
-strip_valuehash_subdocument_ids(Schema, Prefixes, JSON_In, Stripped) :-
+    strip_valuehash_identity(Schema, Prefixes, Stripped0, Stripped).
+strip_valuehash_subdocument_ids(Schema, Prefixes, Class, JSON_In, Stripped) :-
     is_list(JSON_In),
     !,
-    maplist(strip_valuehash_subdocument_ids(Schema, Prefixes), JSON_In, Stripped).
-strip_valuehash_subdocument_ids(_Schema, _Prefixes, JSON_In, JSON_In).
+    maplist(strip_valuehash_subdocument_ids(Schema, Prefixes, Class), JSON_In, Stripped).
+strip_valuehash_subdocument_ids(_Schema, _Prefixes, _Class, JSON_In, JSON_In).
 
-strip_valuehash_subdocument_pair(Schema, Prefixes, Key-Value, Key-Stripped) :-
-    strip_valuehash_subdocument_ids(Schema, Prefixes, Value, Stripped).
-
-strip_changed_valuehash_pair(Schema, Prefixes, JSON_In, Key-Value, Key-Stripped) :-
-    (   get_dict(Key, JSON_In, Value_In)
-    ->  strip_changed_valuehash_ids(Schema, Prefixes, Value_In, Value, Stripped)
+strip_changed_valuehash_pair(Schema, Prefixes, Class, JSON_In, Key-Value, Key-Stripped) :-
+    (   at_prefixed_key(Key)
+    ->  Stripped = Value
+    ;   property_subdocument_class(Schema, Class, Key, Element_Class)
+    ->  (   get_dict(Key, JSON_In, Value_In)
+        ->  strip_changed_valuehash_ids(Schema, Prefixes, Element_Class,
+                                        Value_In, Value, Stripped)
+        ;   strip_valuehash_subdocument_ids(Schema, Prefixes, Element_Class,
+                                            Value, Stripped)
+        )
     ;   Stripped = Value
     ).
 
+strip_valuehash_subdocument_pair(Schema, Prefixes, Class, Key-Value, Key-Stripped) :-
+    (   at_prefixed_key(Key)
+    ->  Stripped = Value
+    ;   property_subdocument_class(Schema, Class, Key, Element_Class)
+    ->  strip_valuehash_subdocument_ids(Schema, Prefixes, Element_Class,
+                                        Value, Stripped)
+    ;   Stripped = Value
+    ).
+
+at_prefixed_key(Key) :-
+    atom_string(Key, Key_String),
+    sub_string(Key_String, 0, 1, _, "@").
+
+property_subdocument_class(Schema, Class, Key, Element_Class) :-
+    catch(prefix_expand_schema(Key, Schema, Predicate), _, fail),
+    schema_class_predicate_type(Schema, Class, Predicate, Descriptor),
+    descriptor_subdocument_class(Schema, Descriptor, Element_Class).
+
+descriptor_subdocument_class(Schema, class(Class), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, optional(Class), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, cardinality(Class, _, _), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, set(Class), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, set(Class, _, _), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, list(Class), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, array(Class, _), Class) :-
+    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(Schema, table(Class), Class) :-
+    schema_is_subdocument(Schema, Class).
+
+strip_valuehash_identity(Schema, Prefixes, Dict, Stripped) :-
+    (   get_dict('@type', Dict, Type),
+        catch(prefix_expand_schema(Type, Schema, Type_Ex), _, fail),
+        schema_is_subdocument(Schema, Type_Ex),
+        schema_key_descriptor(Schema, Prefixes, Type_Ex, value_hash(_))
+    ->  (   del_dict('@id', Dict, _, Stripped)
+        ->  true
+        ;   Stripped = Dict
+        )
+    ;   Stripped = Dict
+    ).
 
 apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Captures_Out) :-
     get_dict('@delete', Diff, Delete_Candidate),
