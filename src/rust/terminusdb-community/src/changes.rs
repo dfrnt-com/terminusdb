@@ -14,7 +14,7 @@ use crate::{
     types::{transaction_instance_layer, transaction_schema_layer},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum ChangeType {
     Added(u64),
     Deleted(u64),
@@ -49,20 +49,34 @@ fn is_document_type(
     json_document_id == Some(type_id) || document_type_ids.contains(&type_id)
 }
 
-pub fn changed_document_ids(
+fn document_type_context(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
-) -> io::Result<Vec<(u64, ChangeType)>> {
+) -> (HashSet<u64>, Option<u64>, Option<u64>) {
     let schema_rdf = RdfIds::new(Some(schema.clone()));
     let schema_sys = SysIds::new(Some(schema.clone()));
     let schema_context = SchemaQueryContext::new(schema, &schema_rdf, &schema_sys);
     let schema_document_type_ids = schema_context.get_document_type_ids_from_schema();
-    let document_type_ids: HashSet<u64> = schema_context
+    let document_type_ids = schema_context
         .schema_to_instance_types(instance, schema_document_type_ids)
         .collect();
 
-    let rdf_type_id = instance.predicate_id(RDF_TYPE);
-    let json_document_id = instance.subject_id(SYS_JSON_DOCUMENT);
+    (
+        document_type_ids,
+        instance.predicate_id(RDF_TYPE),
+        instance.subject_id(SYS_JSON_DOCUMENT),
+    )
+}
+
+pub fn changed_document_ids(
+    schema: &SyncStoreLayer,
+    instance: &SyncStoreLayer,
+) -> io::Result<Vec<(u64, ChangeType)>> {
+    let (document_type_ids, rdf_type_id, json_document_id) =
+        document_type_context(schema, instance);
+    let schema_rdf = RdfIds::new(Some(schema.clone()));
+    let schema_sys = SysIds::new(Some(schema.clone()));
+    let schema_context = SchemaQueryContext::new(schema, &schema_rdf, &schema_sys);
     if rdf_type_id.is_none() {
         return Ok(Vec::with_capacity(0));
     }
@@ -247,6 +261,90 @@ pub fn changed_document_ids(
     Ok(result)
 }
 
+/// Return the addition triples owned by each added document, grouped by
+/// document. Ownership follows outbound containment and stops at document
+/// boundaries, so referenced documents are copied as references only.
+fn added_document_delta_rows(
+    schema: &SyncStoreLayer,
+    instance: &SyncStoreLayer,
+) -> io::Result<Vec<(u64, u64, u64, u64)>> {
+    let changes = changed_document_ids(schema, instance)?;
+    let (document_type_ids, rdf_type_id, json_document_id) =
+        document_type_context(schema, instance);
+    let rdf_type_id = match rdf_type_id {
+        Some(id) => id,
+        None => return Ok(Vec::new()),
+    };
+
+    let mut owners: HashMap<u64, u64> = HashMap::new();
+    for (doc_id, change_type) in &changes {
+        if !matches!(*change_type, ChangeType::Added(_)) {
+            continue;
+        }
+
+        let mut visited: HashSet<u64> = HashSet::new();
+        let mut visit_next = vec![*doc_id];
+        while let Some(id) = visit_next.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            owners.entry(id).or_insert(*doc_id);
+
+            for triple in instance.triples_s(id) {
+                if let Some(true) = instance.id_object_is_node(triple.object) {
+                    let object_is_document = instance
+                        .single_triple_sp(triple.object, rdf_type_id)
+                        .map(|type_triple| {
+                            is_document_type(
+                                type_triple.object,
+                                json_document_id,
+                                &document_type_ids,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !object_is_document {
+                        visit_next.push(triple.object);
+                    }
+                }
+            }
+        }
+    }
+
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut grouped: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
+    for triple in instance.triple_additions()? {
+        if let Some(doc_id) = owners.get(&triple.subject) {
+            grouped.entry(*doc_id).or_default().push((
+                triple.subject,
+                triple.predicate,
+                triple.object,
+            ));
+        }
+    }
+
+    let mut doc_ids: Vec<u64> = grouped.keys().copied().collect();
+    doc_ids.sort_by_key(|id| instance.id_subject(*id).unwrap_or_default());
+
+    let mut rows = Vec::new();
+    for doc_id in doc_ids {
+        if let Some(triples) = grouped.get(&doc_id) {
+            for (subject, predicate, object) in triples {
+                rows.push((doc_id, *subject, *predicate, *object));
+            }
+        }
+    }
+    rows.shrink_to_fit();
+    Ok(rows)
+}
+
+struct DeltaRowsState {
+    rows: Vec<(u64, u64, u64, u64)>,
+    layer: SyncStoreLayer,
+}
+
 struct State {
     changes: Vec<(u64, ChangeType)>,
     layer: SyncStoreLayer,
@@ -335,6 +433,46 @@ predicates! {
                 change_type_term.unify(change_type.as_atom())?;
 
                 Ok(!changes.is_empty())
+            } else {
+                Err(PrologError::Failure)
+            }
+        }
+    }
+
+    /// Nondet predicate that streams addition triples for documents added in
+    /// a squashed delta layer. Triples are grouped by owning document and use
+    /// numeric layer-local ids so Prolog can translate them once against the
+    /// source layer before inserting them into the target layer.
+    ///
+    /// Signature: added_document_delta_triple(+Transaction, -DocumentIRI,
+    /// -SubjectId, -PredicateId, -ObjectId)
+    #[module("$changes")]
+    nondet fn added_document_delta_triple<DeltaRowsState>(context, transaction_term, doc_term, subject_id_term, predicate_id_term, object_id_term) {
+        setup => {
+            let schema_layer = transaction_schema_layer(context, transaction_term)?;
+            let instance_layer = transaction_instance_layer(context, transaction_term)?;
+            match (schema_layer, instance_layer) {
+                (Some(schema_layer), Some(instance_layer)) => {
+                    let rows = context.try_or_die(added_document_delta_rows(&schema_layer, &instance_layer))?;
+                    if rows.is_empty() {
+                        Err(PrologError::Failure)
+                    } else {
+                        Ok(Some(DeltaRowsState { rows, layer: instance_layer }))
+                    }
+                },
+                _ => Err(PrologError::Failure)
+            }
+        },
+        call(state) => {
+            let DeltaRowsState{rows, layer} = state;
+            if let Some((doc_id, subject, predicate, object)) = rows.pop() {
+                let doc_iri = layer.id_subject(doc_id).expect("id was not in dictionary");
+                doc_term.unify(doc_iri)?;
+                subject_id_term.unify(subject)?;
+                predicate_id_term.unify(predicate)?;
+                object_id_term.unify(object)?;
+
+                Ok(!rows.is_empty())
             } else {
                 Err(PrologError::Failure)
             }
@@ -599,6 +737,7 @@ predicates! {
 pub fn register() {
     register_changed_document_id();
     register_changed_document_id_filtered();
+    register_added_document_delta_triple();
     register_collect_changed_documents();
     register_collect_changed_documents_filtered();
     register_collect_changed_embedding_types();

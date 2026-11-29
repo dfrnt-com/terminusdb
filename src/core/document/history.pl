@@ -7,6 +7,7 @@
               enrich_entry/7,
               changed_document_id/2,
               commits_changed_id/5,
+              squashed_delta_transaction/5,
               commit_info_dict/3
           ]).
 
