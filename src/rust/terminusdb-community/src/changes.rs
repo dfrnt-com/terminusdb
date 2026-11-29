@@ -774,9 +774,10 @@ predicates! {
     /// interior triples for changed documents. Operation is 1 for addition
     /// and 2 for removal. Addition rows include the visible closure of reused
     /// content-addressed JSON so a target that dropped its last reference can
-    /// reconstruct the payload. Interior removal rows are conditional: the
-    /// caller must retain a removal whose subject is still reachable from
-    /// another target document. Documents whose delta reaches mutable nested
+    /// reconstruct the payload. Interior removal rows are conditional: when
+    /// the removal subject is still reachable from another target document,
+    /// the caller must keep that target triple and not apply the removal.
+    /// Documents whose delta reaches mutable nested
     /// non-document nodes are omitted for document merge fallback.
     ///
     /// Signature: changed_document_delta_triple(+Transaction,
