@@ -123,92 +123,71 @@ pub fn changed_document_ids(
         }
     }
 
-    let mut delta_parents: HashMap<u64, Vec<u64>> = HashMap::new();
-    for t in instance.triple_additions()? {
-        if t.predicate != rdf_type_id
-            && instance.id_object_is_node(t.object).unwrap_or(false)
-        {
-            delta_parents.entry(t.object).or_default().push(t.subject);
-        }
-    }
-    for t in instance.triple_removals()? {
-        if t.predicate != rdf_type_id
-            && instance.id_object_is_node(t.object).unwrap_or(false)
-        {
-            delta_parents.entry(t.object).or_default().push(t.subject);
-        }
-    }
-
     // Phase 2 — partition into document-type entries and non-document entries.
-    // Document-type entries keep their original change classification. Every
-    // changed non-document entry is a containment candidate: interior
-    // replacement can rewrite collection nodes without touching the enclosing
-    // document's own root triple, so assuming that a parent entry already
-    // exists loses the document scope for the change.
+    // Document-type entries keep their original change classification;
+    // only Changed non-document entries are collected for the containment
+    // walk-up in Phase 3.  Added/Deleted non-document entries (subdocuments,
+    // Cons cells) are skipped: their parent document always has its own
+    // change entry (Added parent for new docs, Changed parent for updates,
+    // link-removal for deletions), so the walk-up would be redundant.
+    // Walking them up would also cause non-deterministic results because
+    // HashMap iteration order is randomised per-process, and shared Cons
+    // cells can pollute the visited set via different walk-up paths.
     let mut result: HashMap<u64, ChangeType> = HashMap::new();
     let mut visited: HashSet<u64> = HashSet::new();
     let mut nondoc_ids: Vec<u64> = Vec::new();
 
     for (id, change_type) in changes {
         let type_id = match &change_type {
-            ChangeType::Added(t) | ChangeType::Deleted(t) => Some(*t),
-            ChangeType::Changed => instance.single_triple_sp(id, rdf_type_id).map(|t| t.object),
+            ChangeType::Added(t) | ChangeType::Deleted(t) => *t,
+            ChangeType::Changed => {
+                if let Some(t) = instance.single_triple_sp(id, rdf_type_id) {
+                    t.object
+                } else {
+                    continue;
+                }
+            }
         };
 
-        if type_id
-            .map(|type_id| is_document_type(type_id, json_document_id, &document_type_ids))
-            .unwrap_or(false)
-        {
+        if is_document_type(type_id, json_document_id, &document_type_ids) {
             visited.insert(id);
             result.insert(id, change_type);
         } else {
-            nondoc_ids.push(id);
+            // Only Changed non-doc entries need containment walk-up.
+            // Added/Deleted entries always have a parent with its own entry.
+            if matches!(change_type, ChangeType::Changed) {
+                nondoc_ids.push(id);
+            }
         }
     }
 
     // Phase 3 — walk up the containment hierarchy for non-document entries
-    // to find every enclosing document and report it as Changed. Visible
-    // parents cover unchanged interior prefixes, while delta parents cover
-    // removed links that no longer exist in the final layer. Both are needed:
-    // a collection update can remove a chain whose only connection to the
-    // document is itself part of the delta.
+    // to find the enclosing document and report it as Changed.
+    // Deletions are skipped: the parent's link-removal triple guarantees
+    // the parent already appears in `changes` with its own entry.
     for id in nondoc_ids {
-        if !visited.insert(id) {
+        if visited.contains(&id) {
             continue;
         }
+        visited.insert(id);
 
-        let mut visit_next = vec![id];
-        while let Some(current) = visit_next.pop() {
-            let mut parents: Vec<u64> = instance
-                .triples_o(current)
-                .filter(|triple| triple.predicate != rdf_type_id)
-                .map(|triple| triple.subject)
-                .collect();
-            if let Some(delta) = delta_parents.get(&current) {
-                parents.extend(delta.iter().copied());
+        let mut current = id;
+        while let Some(parent_triple) = instance.triples_o(current).next() {
+            let parent_id = parent_triple.subject;
+            if current != id && visited.contains(&parent_id) {
+                break;
             }
-            parents.sort_unstable();
-            parents.dedup();
+            visited.insert(parent_id);
+            current = parent_id;
 
-            for parent_id in parents {
-                if parent_id == current {
-                    continue;
+            if let Some(parent_type_triple) = instance.single_triple_sp(parent_id, rdf_type_id) {
+                let parent_type = parent_type_triple.object;
+                if is_document_type(parent_type, json_document_id, &document_type_ids) {
+                    result.entry(current).or_insert(ChangeType::Changed);
+                    break;
                 }
-                let parent_is_document = instance
-                    .single_triple_sp(parent_id, rdf_type_id)
-                    .map(|parent_type_triple| {
-                        is_document_type(
-                            parent_type_triple.object,
-                            json_document_id,
-                            &document_type_ids,
-                        )
-                    })
-                    .unwrap_or(false);
-                if parent_is_document {
-                    result.entry(parent_id).or_insert(ChangeType::Changed);
-                } else if visited.insert(parent_id) {
-                    visit_next.push(parent_id);
-                }
+            } else {
+                break;
             }
         }
     }
