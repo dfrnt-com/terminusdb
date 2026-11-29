@@ -258,11 +258,11 @@ describe('rebase-conflict-resolution', function () {
     await request(agent.delete(docPath(local, branch)).query({ author: 'a', message, id }))
   }
 
-  const setupBranches = async (name, initial, act) => {
+  const setupBranches = async (name, initial, act, schemaDocuments = schema) => {
     const suffix = `${name}-${Math.random().toString(36).slice(2, 8)}`
     const local = `${dbName}-${suffix}`
     await request(agent.post('/api/db/admin/' + local).send({ label: suffix }))
-    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=schema&graph_type=schema`).send(schema))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=schema&graph_type=schema`).send(schemaDocuments))
     if (initial) {
       await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=base`).send(initial))
     }
@@ -404,6 +404,34 @@ describe('rebase-conflict-resolution', function () {
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
     expect(doc.body.label).to.equal('source label')
     expect(doc.body.items).to.deep.equal(['a'])
+  })
+
+  it('replays target edits before destructive migrations', async function () {
+    this.timeout(60000)
+    const requiredSchema = schema.map(doc => (doc['@id'] === 'Thing'
+      ? { ...doc, req: 'xsd:string' }
+      : doc))
+    const requiredBase = { ...base, req: 'present' }
+    const local = await setupBranches('target-destructive-migration', requiredBase, async (branch, db) => {
+      if (branch === 'other') {
+        await write(db, branch, { ...requiredBase, label: 'pre-migration' }, 'edit before migration')
+        const migration = await request(agent.post(`/api/migration/admin/${db}/local/branch/other`).send({
+          author: 'a',
+          message: 'remove req',
+          allow_destructive_migration: true,
+          operations: [{ '@type': 'DeleteClassProperty', class: 'Thing', property: 'req' }],
+        }))
+        expect(migration.status, `migration status: ${JSON.stringify(migration.body)}`).to.equal(200)
+      } else {
+        await write(db, branch, { ...requiredBase, tags: ['x', 'z'] }, 'source edit')
+      }
+    }, requiredSchema)
+    const result = await rebase(local, 'merge')
+    expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
+    expect(doc.body.label).to.equal('pre-migration')
+    expect(doc.body).to.not.have.property('req')
+    expect(doc.body.tags.slice().sort()).to.deep.equal(['x', 'z'])
   })
 
   it('converges deletion on both sides', async function () {
