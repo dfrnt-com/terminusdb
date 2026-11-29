@@ -14,6 +14,9 @@ use crate::{
     types::{transaction_instance_layer, transaction_schema_layer},
 };
 
+const DELTA_ADDITION: u64 = 1;
+const DELTA_REMOVAL: u64 = 2;
+
 #[derive(Debug, Clone, Copy)]
 pub enum ChangeType {
     Added(u64),
@@ -276,7 +279,15 @@ fn added_document_delta_rows(
         None => return Ok(Vec::new()),
     };
 
+    let additions: Vec<_> = instance.triple_additions()?.collect();
+    let added_type_subjects: HashSet<u64> = additions
+        .iter()
+        .filter(|triple| triple.predicate == rdf_type_id)
+        .map(|triple| triple.subject)
+        .collect();
+
     let mut owners: HashMap<u64, u64> = HashMap::new();
+    let mut incomplete_docs: HashSet<u64> = HashSet::new();
     for doc_iri in doc_iris {
         let doc_id = match instance.subject_id(&doc_iri) {
             Some(id) => id,
@@ -304,6 +315,9 @@ fn added_document_delta_rows(
                         })
                         .unwrap_or(false);
                     if !object_is_document {
+                        if !added_type_subjects.contains(&triple.object) {
+                            incomplete_docs.insert(doc_id);
+                        }
                         visit_next.push(triple.object);
                     }
                 }
@@ -316,7 +330,7 @@ fn added_document_delta_rows(
     }
 
     let mut grouped: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
-    for triple in instance.triple_additions()? {
+    for triple in &additions {
         if let Some(doc_id) = owners.get(&triple.subject) {
             grouped.entry(*doc_id).or_default().push((
                 triple.subject,
@@ -331,6 +345,9 @@ fn added_document_delta_rows(
 
     let mut rows = Vec::new();
     for doc_id in doc_ids {
+        if incomplete_docs.contains(&doc_id) {
+            continue;
+        }
         if let Some(triples) = grouped.get(&doc_id) {
             for (subject, predicate, object) in triples {
                 rows.push((doc_id, *subject, *predicate, *object));
@@ -360,8 +377,8 @@ fn changed_document_root_delta_rows(
 
     let delta_triples: Vec<(u64, _)> = instance
         .triple_additions()?
-        .map(|triple| (1, triple))
-        .chain(instance.triple_removals()?.map(|triple| (2, triple)))
+        .map(|triple| (DELTA_ADDITION, triple))
+        .chain(instance.triple_removals()?.map(|triple| (DELTA_REMOVAL, triple)))
         .collect();
     let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut delta_types: HashMap<u64, HashSet<u64>> = HashMap::new();
@@ -399,7 +416,7 @@ fn changed_document_root_delta_rows(
                 .unwrap_or(false)
     };
 
-    let mut owners: HashMap<u64, u64> = HashMap::new();
+    let mut owners: HashMap<u64, HashSet<u64>> = HashMap::new();
     for doc_iri in doc_iris {
         let doc_id = match instance.subject_id(&doc_iri) {
             Some(id) => id,
@@ -412,12 +429,19 @@ fn changed_document_root_delta_rows(
             if !visited.insert(id) {
                 continue;
             }
-            owners.entry(id).or_insert(doc_id);
+            owners.entry(id).or_default().insert(doc_id);
 
             if let Some(objects) = edges.get(&id) {
                 for object in objects {
                     if !is_boundary_document(*object) {
                         visit_next.push(*object);
+                    }
+                }
+            }
+            for triple in instance.triples_s(id) {
+                if let Some(true) = instance.id_object_is_node(triple.object) {
+                    if !is_boundary_document(triple.object) {
+                        visit_next.push(triple.object);
                     }
                 }
             }
@@ -431,16 +455,18 @@ fn changed_document_root_delta_rows(
     let mut grouped: HashMap<u64, Vec<(u64, u64, u64, u64)>> = HashMap::new();
     let mut unsafe_docs: HashSet<u64> = HashSet::new();
     for (operation, triple) in &delta_triples {
-        if let Some(doc_id) = owners.get(&triple.subject) {
-            if triple.subject == *doc_id {
-                grouped.entry(*doc_id).or_default().push((
-                    *operation,
-                    triple.subject,
-                    triple.predicate,
-                    triple.object,
-                ));
-            } else {
-                unsafe_docs.insert(*doc_id);
+        if let Some(doc_ids) = owners.get(&triple.subject) {
+            for doc_id in doc_ids {
+                if triple.subject == *doc_id {
+                    grouped.entry(*doc_id).or_default().push((
+                        *operation,
+                        triple.subject,
+                        triple.predicate,
+                        triple.object,
+                    ));
+                } else {
+                    unsafe_docs.insert(*doc_id);
+                }
             }
         }
     }
