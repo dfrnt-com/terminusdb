@@ -199,10 +199,10 @@ rebase_apply_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
     (   Document_Plans \== [],
         commit_instance_layer(Their_Repo_Context, Their_Commit_Uri, Their_Layer),
         \+ segment_writes_schema(Their_Repo_Context, [Their_Commit_Id]),
-        mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set),
+        mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set, Owned_Pairs),
         (   Final == true
         ;   roots_include_document_plan(Roots, Document_Plans))
-    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
+    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, Owned_Pairs, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
     ;   apply_commit_on_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, Author, New_Commit_Id, New_Commit_Uri),
         Resolution_Reports = []).
 
@@ -217,18 +217,19 @@ commit_instance_layer(Askable, Commit_Uri, Layer) :-
     triple_store(Store),
     store_id_layer(Store, Layer_Id, Layer).
 
-% mergeable_roots(+Us_Repo_Context, +Us_Commit_Uri, +Their_Transaction, +Their_Layer, -Roots, -Cell_Set) is semidet.
+% mergeable_roots(+Us_Repo_Context, +Us_Commit_Uri, +Their_Transaction, +Their_Layer, -Roots, -Cell_Set, -Owned_Pairs) is semidet.
 %
 % Document identity comes from the commit delta. Collection ownership still
 % comes from the cell graph because List and Array cells have random ids; if
 % that ownership cannot be resolved the commit falls back to raw replay.
-mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set) :-
+mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set, Owned_Pairs) :-
     findall(Document_Root, changed_document_id(Their_Transaction, Document_Root), Document_Roots0),
     sort(Document_Roots0, Document_Roots),
     (   layer_touches_collections(Their_Layer)
-    ->  merged_roots(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Collection_Roots, Cell_Set)
+    ->  merged_roots(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Collection_Roots, Cell_Set, Owned_Pairs)
     ;   Collection_Roots = [],
-        cell_set([], Cell_Set)),
+        cell_set([], Cell_Set),
+        Owned_Pairs = []),
     append(Document_Roots, Collection_Roots, Roots0),
     sort(Roots0, Roots),
     Roots \== [].
@@ -238,17 +239,17 @@ delta_edges(Layer, Added, Deleted) :-
     findall(S-P-O, xrdf_added([RWO], S, P, O), Added),
     findall(S-P-O, xrdf_deleted([RWO], S, P, O), Deleted).
 
-% merged_roots(+Us_Repo_Context, +Us_Commit_Uri, +Their_Layer, -Roots, -Cell_Set) is semidet.
+% merged_roots(+Us_Repo_Context, +Us_Commit_Uri, +Their_Layer, -Roots, -Cell_Set, -Owned_Pairs) is semidet.
 %
 % Fails when cell ownership cannot be resolved, in which case the caller
 % falls back to raw replay.
-merged_roots(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set) :-
+merged_roots(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set, Owned_Pairs) :-
     delta_edges(Their_Layer, Added, Deleted),
     append(Added, Deleted, Edges),
     commit_id_uri(Us_Repo_Context, Us_Commit_Id, Us_Commit_Uri),
     commit_query_context(Us_Repo_Context, Us_Commit_Id, Head_Transaction, _),
     database_schema(Head_Transaction, Schema),
-    affected_roots(Edges, Schema, Their_Layer, Roots, Cell_Set).
+    affected_roots(Edges, Schema, Their_Layer, Roots, Cell_Set, Owned_Pairs).
 
 commit_query_context(Repo_Context, Commit_Id, Transaction, Context) :-
     [TO] = Repo_Context.transaction_objects,
@@ -259,13 +260,13 @@ commit_query_context(Repo_Context, Commit_Id, Transaction, Context) :-
         open_descriptor(Descriptor, _, Transaction, [TO.descriptor=TO, Commit_RWO.descriptor=Commit_RWO], _)),
     create_context(Transaction, Context).
 
-% affected_roots(+Edges, +Schema, +Layer, -Roots, -Cell_Set) is semidet.
+% affected_roots(+Edges, +Schema, +Layer, -Roots, -Cell_Set, -Owned_Pairs) is semidet.
 %
 % Roots are the typed non-subdocument nodes whose delta edges reach the
-% collection cells; Cell_Set holds the cells as a dict for membership tests.
-% Fails when any cell has no unique owner, in which case the caller falls
-% back to raw replay.
-affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
+% collection cells; Cell_Set holds the cells as a dict for membership tests,
+% and Owned_Pairs carries each root with the cells it owns. Fails when any
+% cell has no unique owner, in which case the caller falls back to raw replay.
+affected_roots(Edges, Schema, Layer, Roots, Cell_Set, Owned_Pairs) :-
     findall(Cell, (member(Cell-P-_, Edges), collection_predicate(P)), Cells0),
     sort(Cells0, Cells),
     Cells \== [],
@@ -292,7 +293,8 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
     findall(Root, (member(Root-Owned_Cells, Candidate_Owned), Owned_Cells \== []), Roots0),
     sort(Roots0, Roots),
-    Roots \== [].
+    Roots \== [],
+    Owned_Pairs = Candidate_Owned.
 
 type_delta_map(Edges, Map) :-
     foldl(type_delta_step, Edges, _{}, Map).
@@ -366,7 +368,7 @@ dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, [Object|Objects], Visited_In, 
     dfs_cells(Map, Cell_Set, Candidate_Set, Root, Object, Visited_In, Found_In, Visited1, Found1),
     dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, Objects, Visited1, Found1, Visited_Out, Found_Out).
 
-apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
+apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, Owned_Pairs, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_id_to_metadata(Their_Repo_Context, Their_Commit_Id, _Their_Author, Message, _Their_Timestamp),
     Commit_Info = commit_info{author: Author, message: Message,
                               merge_source: _{operation: rebase,
@@ -384,11 +386,30 @@ apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
         append(Roots, Plan_Roots, Action_Roots0),
         sort(Action_Roots0, Action_Roots)
     ;   Action_Roots = Roots),
-    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Action_Roots, Action), Actions),
+    % A pure addition has no base or head counterpart, so there is nothing to
+    % merge; the raw delta already writes it with the identity the commit
+    % carried, which document insertion cannot always reproduce.
+    exclude(pure_addition_root(Base_Context, Head_Context), Action_Roots, Merged_Roots),
+    ord_subtract(Action_Roots, Merged_Roots, Pure_Roots),
+    findall(Cell, (member(Pure_Root, Pure_Roots),
+                   memberchk(Pure_Root-Pure_Owned, Owned_Pairs),
+                   member(Cell, Pure_Owned)),
+            Pure_Cells0),
+    sort(Pure_Cells0, Pure_Cells),
+    cell_set(Pure_Cells, Pure_Cell_Set),
+    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Merged_Roots, Action), Actions),
     actions_resolution_reports(Actions, Resolution_Reports),
     apply_layer_change(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, schema, Schema_Layer_Uri),
-    build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Action_Roots, Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
+    build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Merged_Roots, Cell_Set, Pure_Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
     insert_child_commit_object(Us_Repo_Context, Us_Commit_Uri, Schema_Layer_Uri, Instance_Layer_Uri, Commit_Info, New_Commit_Id, New_Commit_Uri).
+
+pure_addition_root(Base_Context, Head_Context, Root) :-
+    get_document_maybe(Head_Context, Root, Head_Document),
+    Head_Document == missing,
+    (   Base_Context == none
+    ->  true
+    ;   get_document_maybe(Base_Context, Root, Base_Document),
+        Base_Document == missing).
 
 % merged_document_action(+Base_Context, +Their_Context, +Head_Context, +Schema, +Prefixes, +Resolution, +Document_Plans, +Roots, -Action) is nondet.
 %
@@ -452,7 +473,7 @@ get_document_maybe(Context, Id, Document) :-
 % One instance layer for the replayed commit: the commit's raw delta minus
 % the affected document closures, plus document-level writes of the merged
 % documents, all in a single layer builder.
-build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set, Head_Context, Actions, Instance_Layer_Uri) :-
+build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set, Pure_Cell_Set, Head_Context, Actions, Instance_Layer_Uri) :-
     delta_edges(Their_Layer, Added, Deleted),
     triple_store(Store),
     (   layer_uri_for_commit(Us_Repo_Context, Us_Commit_Uri, instance, Us_Layer_Uri)
@@ -466,11 +487,11 @@ build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, 
     Write_TO = Head_TO.put(instance_objects, [Write_RWO]),
     create_context(Write_TO, Write_Context),
     forall(member(S-P-O, Added),
-           (   skip_subject(S, Roots, Cell_Set)
+           (   skip_subject(S, Roots, Cell_Set, Pure_Cell_Set)
            ->  true
            ;   insert(Write_RWO, S, P, O, _))),
     forall(member(S-P-O, Deleted),
-           (   skip_subject(S, Roots, Cell_Set)
+           (   skip_subject(S, Roots, Cell_Set, Pure_Cell_Set)
            ->  true
            ;   delete(Write_RWO, S, P, O, _))),
     forall(member(doc(Id, Merged, Kind, _Reports, Raw_JSON), Actions),
@@ -479,14 +500,15 @@ build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, 
     store_id_layer(Store, New_Layer_Id, New_Layer),
     insert_layer_object(Us_Repo_Context, New_Layer_Id, Instance_Layer_Uri).
 
-skip_subject(S, Roots, _) :-
+skip_subject(S, Roots, _, _) :-
     member(Root, Roots),
     atom_concat(Root, Suffix, S),
     (   Suffix == ''
     ;   sub_atom(Suffix, 0, 1, _, '/')),
     !.
-skip_subject(S, _Roots, Cell_Set) :-
+skip_subject(S, _Roots, Cell_Set, Pure_Cell_Set) :-
     get_dict(S, Cell_Set, _),
+    \+ get_dict(S, Pure_Cell_Set, _),
     !.
 
 apply_doc_action(_Write_Context, _Id, _Merged, none, _) :-
