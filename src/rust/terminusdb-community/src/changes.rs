@@ -415,11 +415,13 @@ fn added_document_delta_rows(
     Ok(rows)
 }
 
-/// Return root-owned addition and removal triples for changed documents.
-/// A document is omitted when its delta reaches non-document nodes, since
-/// those nodes can be shared with target-side documents and need document
-/// merge logic. Root triples are safe to copy: they are scalar fields or
-/// references whose object lifecycle is tracked as a separate document.
+/// Return owned addition and removal triples for changed documents.
+/// Root triples are scalar fields or references whose object lifecycle is
+/// tracked separately. Content-addressed sys:JSON interior triples are
+/// immutable and may be copied; the merge caller must retain removals whose
+/// subject is still referenced by another target document. Other nested
+/// non-document nodes force a document merge fallback because their
+/// reference lifecycle is not provable here.
 fn changed_document_root_delta_rows(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
@@ -520,6 +522,17 @@ fn changed_document_root_delta_rows(
         if let Some(doc_ids) = owners.get(&triple.subject) {
             for doc_id in doc_ids {
                 if triple.subject == *doc_id {
+                    grouped.entry(*doc_id).or_default().push((
+                        *operation,
+                        triple.subject,
+                        triple.predicate,
+                        triple.object,
+                    ));
+                } else if instance
+                    .id_subject(triple.subject)
+                    .map(|iri| is_content_addressed_json(&iri))
+                    .unwrap_or(false)
+                {
                     grouped.entry(*doc_id).or_default().push((
                         *operation,
                         triple.subject,
@@ -1310,6 +1323,7 @@ mod detector_tests {
     const CONTAINER_DOC: &str = "http://example.com/instance/container";
     const SHARED_DOC: &str = "http://example.com/instance/shared";
     const JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0001";
+    const NEW_JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0002";
     const CONS_NODE: &str = "http://example.com/instance/cons";
     const ARRAY_NODE: &str = "http://example.com/instance/array";
     const CONTENT_PREDICATE: &str = "http://example.com/schema#content";
@@ -1479,6 +1493,64 @@ mod detector_tests {
             ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"),
             ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "new"),
         );
+    }
+
+    #[test]
+    fn content_addressed_json_replacement_emits_nested_delta_rows() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        b.remove_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            CONTENT_PREDICATE,
+            JSON_NODE,
+        ))
+        .unwrap();
+        b.remove_value_triple(ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            CONTENT_PREDICATE,
+            NEW_JSON_NODE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NEW_JSON_NODE,
+            RDF_TYPE,
+            crate::consts::SYS_JSON,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(NEW_JSON_NODE, JSON_X, "new"))
+            .unwrap();
+        let layer = b.commit().unwrap();
+
+        let rows = changed_document_root_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()])
+            .unwrap();
+        let old_json_id = layer.subject_id(JSON_NODE).unwrap();
+        let new_json_id = layer.subject_id(NEW_JSON_NODE).unwrap();
+        let json_x_id = layer.predicate_id(JSON_X).unwrap();
+        assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
+            *operation == DELTA_REMOVAL && *subject == old_json_id && *predicate == json_x_id
+        }));
+        assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
+            *operation == DELTA_ADDITION && *subject == new_json_id && *predicate == json_x_id
+        }));
+    }
+
+    #[test]
+    fn mutable_nested_change_remains_document_merge_fallback() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        b.remove_value_triple(ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "new"))
+            .unwrap();
+        let layer = b.commit().unwrap();
+
+        let rows = changed_document_root_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()])
+            .unwrap();
+        assert!(rows.is_empty());
     }
 
     #[test]
