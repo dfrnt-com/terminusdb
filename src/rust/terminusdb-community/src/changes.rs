@@ -76,6 +76,10 @@ fn document_type_context(
     )
 }
 
+/// Return document ids whose visible contents changed in this delta.
+/// The order is unspecified: containment and reference propagation use hash
+/// maps, so callers that zip or page two result sets must sort by document
+/// IRI themselves.
 pub fn changed_document_ids(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
@@ -1290,5 +1294,204 @@ mod embedding_change_tests {
         for (_, subject, predicate, object) in rows {
             assert!(copied_triples.insert((subject, predicate, object)));
         }
+    }
+}
+
+#[cfg(test)]
+mod detector_tests {
+    use super::*;
+    use terminusdb_store_prolog::terminus_store::layer::ValueTriple;
+    use terminusdb_store_prolog::terminus_store::open_sync_memory_store;
+
+    const NORMAL_DOC_TYPE: &str = "http://example.com/schema#NormalDoc";
+    const CONTAINER_DOC_TYPE: &str = "http://example.com/schema#ContainerDoc";
+    const SHARED_DOC_TYPE: &str = "http://example.com/schema#SharedDoc";
+    const NORMAL_DOC: &str = "http://example.com/instance/normal";
+    const CONTAINER_DOC: &str = "http://example.com/instance/container";
+    const SHARED_DOC: &str = "http://example.com/instance/shared";
+    const JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0001";
+    const CONS_NODE: &str = "http://example.com/instance/cons";
+    const ARRAY_NODE: &str = "http://example.com/instance/array";
+    const CONTENT_PREDICATE: &str = "http://example.com/schema#content";
+    const ITEMS_PREDICATE: &str = "http://example.com/schema#items";
+    const ARRAY_PREDICATE: &str = "http://example.com/schema#array";
+    const REF_PREDICATE: &str = "http://example.com/schema#ref";
+    const NAME_PREDICATE: &str = "http://example.com/schema#name";
+    const JSON_X: &str = "http://terminusdb.com/schema/json#x";
+
+    fn add_class(
+        b: &terminusdb_store_prolog::terminus_store::store::sync::SyncStoreLayerBuilder,
+        class: &str,
+    ) {
+        b.add_value_triple(ValueTriple::new_node(
+            class,
+            RDF_TYPE,
+            crate::consts::SYS_CLASS,
+        ))
+        .unwrap();
+    }
+
+    fn detector_schema_layer() -> SyncStoreLayer {
+        let store = open_sync_memory_store();
+        let b = store.create_base_layer().unwrap();
+        add_class(&b, NORMAL_DOC_TYPE);
+        add_class(&b, CONTAINER_DOC_TYPE);
+        add_class(&b, SHARED_DOC_TYPE);
+        b.add_value_triple(ValueTriple::new_node(
+            SHARED_DOC_TYPE,
+            crate::consts::SYS_SHARED,
+            RDF_NIL,
+        ))
+        .unwrap();
+        b.commit().unwrap()
+    }
+
+    fn detector_base_layer() -> SyncStoreLayer {
+        let store = open_sync_memory_store();
+        let b = store.create_base_layer().unwrap();
+        b.add_value_triple(ValueTriple::new_node(NORMAL_DOC, RDF_TYPE, NORMAL_DOC_TYPE))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            CONTENT_PREDICATE,
+            JSON_NODE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            JSON_NODE,
+            RDF_TYPE,
+            crate::consts::SYS_JSON,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            ITEMS_PREDICATE,
+            CONS_NODE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONS_NODE,
+            RDF_TYPE,
+            crate::consts::RDF_LIST,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(
+            CONS_NODE,
+            crate::consts::RDF_FIRST,
+            "old",
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONS_NODE,
+            crate::consts::RDF_REST,
+            RDF_NIL,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            ARRAY_PREDICATE,
+            ARRAY_NODE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            ARRAY_NODE,
+            RDF_TYPE,
+            crate::consts::SYS_ARRAY,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONTAINER_DOC,
+            RDF_TYPE,
+            CONTAINER_DOC_TYPE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONTAINER_DOC,
+            REF_PREDICATE,
+            SHARED_DOC,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(SHARED_DOC, RDF_TYPE, SHARED_DOC_TYPE))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(
+            SHARED_DOC,
+            NAME_PREDICATE,
+            "old",
+        ))
+        .unwrap();
+        b.commit().unwrap()
+    }
+
+    fn change_kinds(
+        schema: &SyncStoreLayer,
+        instance: &SyncStoreLayer,
+    ) -> HashMap<String, &'static str> {
+        changed_document_ids(schema, instance)
+            .unwrap()
+            .into_iter()
+            .map(|(id, change_type)| {
+                let kind = match change_type {
+                    ChangeType::Added(_) => "added",
+                    ChangeType::Deleted(_) => "deleted",
+                    ChangeType::Changed => "changed",
+                };
+                (instance.id_subject(id).unwrap(), kind)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn json_list_and_array_nodes_map_to_containing_document() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        for triple in [
+            ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"),
+            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "old"),
+            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"),
+        ] {
+            b.remove_value_triple(triple).unwrap();
+        }
+        for triple in [
+            ValueTriple::new_string_value(JSON_NODE, JSON_X, "new"),
+            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "new"),
+            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "new"),
+        ] {
+            b.add_value_triple(triple).unwrap();
+        }
+        let layer = b.commit().unwrap();
+
+        let changes = change_kinds(&schema, &layer);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes.get(NORMAL_DOC), Some(&"changed"));
+    }
+
+    #[test]
+    fn shared_document_change_propagates_to_referring_document() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        b.remove_value_triple(ValueTriple::new_string_value(
+            SHARED_DOC,
+            NAME_PREDICATE,
+            "old",
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(
+            SHARED_DOC,
+            NAME_PREDICATE,
+            "new",
+        ))
+        .unwrap();
+        let layer = b.commit().unwrap();
+
+        let changes = change_kinds(&schema, &layer);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.get(SHARED_DOC), Some(&"changed"));
+        assert_eq!(changes.get(CONTAINER_DOC), Some(&"changed"));
     }
 }
