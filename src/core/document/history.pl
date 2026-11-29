@@ -204,12 +204,17 @@ commit_change_buckets(Repo_Context, Branch_Descriptor, Base_Commit_Id,
     ;   Base_Layer = none),
     % Strict conflict detection relies on these buckets to prove writes do
     % not intersect; a squash or collection failure must surface as an error
-    % rather than masquerade as an empty segment.
-    squashed_delta_transaction(Repo_Context, Branch_Descriptor, Base_Layer,
-                               Head_Commit_Id, Delta_Transaction),
-    '$changes':collect_changed_documents(Delta_Transaction,
-                                         Added_Strings, Changed_Strings,
-                                         Deleted_Strings),
+    % rather than masquerade as an empty segment. A head with no instance
+    % layer wrote no documents, so its buckets are empty by construction.
+    (   \+ effective_commit_graph_layer(Repo_Context, Head_Commit_Id, instance, _)
+    ->  Added_Strings = [],
+        Changed_Strings = [],
+        Deleted_Strings = []
+    ;   squashed_delta_transaction(Repo_Context, Branch_Descriptor, Base_Layer,
+                                   Head_Commit_Id, Delta_Transaction),
+        '$changes':collect_changed_documents(Delta_Transaction,
+                                             Added_Strings, Changed_Strings,
+                                             Deleted_Strings)),
     maplist(atom_string, Added_Unsorted, Added_Strings),
     maplist(atom_string, Changed_Unsorted, Changed_Strings),
     maplist(atom_string, Removed_Unsorted, Deleted_Strings),
