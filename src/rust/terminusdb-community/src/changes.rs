@@ -52,6 +52,11 @@ fn is_document_type(
     json_document_id == Some(type_id) || document_type_ids.contains(&type_id)
 }
 
+fn is_content_addressed_json(iri: &str) -> bool {
+    iri.starts_with("terminusdb:///json/JSON/SHA1/")
+        || iri.starts_with("terminusdb:///json/Cons/SHA1/")
+}
+
 fn document_type_context(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
@@ -288,6 +293,7 @@ fn added_document_delta_rows(
 
     let rdf_nil_id = instance.subject_id(RDF_NIL);
     let mut owners: HashMap<u64, u64> = HashMap::new();
+    let mut json_nodes: HashSet<u64> = HashSet::new();
     let mut incomplete_docs: HashSet<u64> = HashSet::new();
     for doc_iri in doc_iris {
         let doc_id = match instance.subject_id(&doc_iri) {
@@ -322,7 +328,13 @@ fn added_document_delta_rows(
                         })
                         .unwrap_or(false);
                     if !object_is_document {
-                        if !added_type_subjects.contains(&triple.object) {
+                        let object_is_json = instance
+                            .id_subject(triple.object)
+                            .map(|iri| is_content_addressed_json(&iri))
+                            .unwrap_or(false);
+                        if object_is_json {
+                            json_nodes.insert(triple.object);
+                        } else if !added_type_subjects.contains(&triple.object) {
                             incomplete_docs.insert(doc_id);
                         }
                         visit_next.push(triple.object);
@@ -346,18 +358,33 @@ fn added_document_delta_rows(
             ));
         }
     }
+    for (node, doc_id) in &owners {
+        if json_nodes.contains(node) {
+            for triple in instance.triples_s(*node) {
+                grouped.entry(*doc_id).or_default().push((
+                    triple.subject,
+                    triple.predicate,
+                    triple.object,
+                ));
+            }
+        }
+    }
 
     let mut doc_ids: Vec<u64> = grouped.keys().copied().collect();
     doc_ids.sort_by_key(|id| instance.id_subject(*id).unwrap_or_default());
 
     let mut rows = Vec::new();
+    let mut seen = HashSet::new();
     for doc_id in doc_ids {
         if incomplete_docs.contains(&doc_id) {
             continue;
         }
         if let Some(triples) = grouped.get(&doc_id) {
             for (subject, predicate, object) in triples {
-                rows.push((doc_id, *subject, *predicate, *object));
+                let row = (doc_id, *subject, *predicate, *object);
+                if seen.insert(row) {
+                    rows.push(row);
+                }
             }
         }
     }
@@ -385,7 +412,11 @@ fn changed_document_root_delta_rows(
     let delta_triples: Vec<(u64, _)> = instance
         .triple_additions()?
         .map(|triple| (DELTA_ADDITION, triple))
-        .chain(instance.triple_removals()?.map(|triple| (DELTA_REMOVAL, triple)))
+        .chain(
+            instance
+                .triple_removals()?
+                .map(|triple| (DELTA_REMOVAL, triple)),
+        )
         .collect();
     let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut delta_types: HashMap<u64, HashSet<u64>> = HashMap::new();
@@ -407,11 +438,7 @@ fn changed_document_root_delta_rows(
         let visible_document = instance
             .single_triple_sp(node, rdf_type_id)
             .map(|type_triple| {
-                is_document_type(
-                    type_triple.object,
-                    json_document_id,
-                    &document_type_ids,
-                )
+                is_document_type(type_triple.object, json_document_id, &document_type_ids)
             })
             .unwrap_or(false);
         visible_document
