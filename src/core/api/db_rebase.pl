@@ -389,7 +389,7 @@ apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
     % A pure addition has no base or head counterpart, so there is nothing to
     % merge; the raw delta already writes it with the identity the commit
     % carried, which document insertion cannot always reproduce.
-    exclude(pure_addition_root(Base_Context, Head_Context), Action_Roots, Merged_Roots),
+    exclude(pure_addition_root(Base_Context, Head_Context, Document_Plans, Action_Roots), Action_Roots, Merged_Roots),
     ord_subtract(Action_Roots, Merged_Roots, Pure_Roots),
     findall(Cell, (member(Pure_Root, Pure_Roots),
                    memberchk(Pure_Root-Pure_Owned, Owned_Pairs),
@@ -403,7 +403,14 @@ apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
     build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Merged_Roots, Cell_Set, Pure_Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
     insert_child_commit_object(Us_Repo_Context, Us_Commit_Uri, Schema_Layer_Uri, Instance_Layer_Uri, Commit_Info, New_Commit_Id, New_Commit_Uri).
 
-pure_addition_root(Base_Context, Head_Context, Root) :-
+pure_addition_root(Base_Context, Head_Context, Document_Plans, Action_Roots, Root) :-
+    \+ memberchk(document_plan(Root, _, _), Document_Plans),
+    % A root nested under another root's document closure is stripped with
+    % it, so it cannot pass through raw.
+    \+ (   member(Other_Root, Action_Roots),
+           Other_Root \== Root,
+           atom_concat(Other_Root, '/', Nested_Prefix),
+           atom_concat(Nested_Prefix, _, Root)),
     get_document_maybe(Head_Context, Root, Head_Document),
     Head_Document == missing,
     (   Base_Context == none
@@ -468,7 +475,7 @@ get_document_maybe(Context, Id, Document) :-
     ->  true
     ;   Document = missing).
 
-% build_merged_instance_layer(+Us_Repo_Context, +Us_Commit_Uri, +Their_Layer, +Roots, +Cell_Set, +Head_Context, +Actions, -Instance_Layer_Uri) is det.
+% build_merged_instance_layer(+Us_Repo_Context, +Us_Commit_Uri, +Their_Layer, +Roots, +Cell_Set, +Pure_Cell_Set, +Head_Context, +Actions, -Instance_Layer_Uri) is det.
 %
 % One instance layer for the replayed commit: the commit's raw delta minus
 % the affected document closures, plus document-level writes of the merged
