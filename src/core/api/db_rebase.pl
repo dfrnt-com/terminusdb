@@ -294,7 +294,8 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
 node_type_delta_or_layer(Edges, Layer, Node, Type) :-
     rdf_type_uri(Type_Predicate),
     (   xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type)
-    ;   member(Node-Type_Predicate-Type, Edges)).
+    ->  true
+    ;   memberchk(Node-Type_Predicate-Type, Edges)).
 
 candidate_owned(Candidate, Owned, Candidate-Owned).
 
@@ -310,22 +311,23 @@ nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner) :-
             (   member(Inner, Owners),
                 \+ (   member(Outer, Owners),
                        Outer \== Inner,
-                       reaches_node(Out_Map, Outer, Inner))),
+                       reaches_node(Out_Map, Inner, Outer))),
             [Owner]).
 
 reaches_node(Out_Map, Start, Target) :-
-    reaches_node(Out_Map, Start, Target, _{}).
+    reachable_nodes(Out_Map, [Start], _{}, Reached),
+    get_dict(Target, Reached, _).
 
-reaches_node(_, Node, Node, _) :-
-    atom(Node),
-    !.
-reaches_node(Out_Map, Node, Target, Seen) :-
-    atom(Node),
-    \+ get_dict(Node, Seen, _),
-    put_dict(Node, Seen, true, Seen1),
-    get_dict(Node, Out_Map, Objects),
-    member(Object, Objects),
-    reaches_node(Out_Map, Object, Target, Seen1).
+reachable_nodes(_, [], Reached, Reached).
+reachable_nodes(Out_Map, [Node|Rest], Seen, Reached) :-
+    (   atom(Node),
+        \+ get_dict(Node, Seen, _)
+    ->  put_dict(Node, Seen, true, Seen1),
+        (   get_dict(Node, Out_Map, Objects)
+        ->  append(Rest, Objects, Next)
+        ;   Next = Rest),
+        reachable_nodes(Out_Map, Next, Seen1, Reached)
+    ;   reachable_nodes(Out_Map, Rest, Seen, Reached)).
 
 outgoing_map(Edges, Map) :-
     foldl(outgoing_step, Edges, _{}, Map).
