@@ -1171,4 +1171,111 @@ mod embedding_change_tests {
         let changed = changed_embedding_type_ids(&layer).unwrap();
         assert!(changed.is_empty());
     }
+
+    const ROW_TYPE: &str = "http://example.com/schema#Row";
+    const DOC_COMPLETE: &str = "http://example.com/instance/complete";
+    const DOC_INCOMPLETE: &str = "http://example.com/instance/incomplete";
+    const DOC_SECOND: &str = "http://example.com/instance/second";
+    const SHARED_JSON: &str = "terminusdb:///json/JSON/SHA1/sharedsharedsharedsharedshared0001";
+    const CHILD_JSON: &str = "terminusdb:///json/JSON/SHA1/sharedsharedsharedsharedshared0002";
+    const EXISTING_NONDOC: &str = "http://example.com/instance/existing-non-document";
+    const CONTENT_PREDICATE: &str = "http://example.com/schema#content";
+    const JSON_X: &str = "http://terminusdb.com/schema/json#x";
+    const JSON_Y: &str = "http://terminusdb.com/schema/json#y";
+    const JSON_CHILD: &str = "http://terminusdb.com/schema/json#child";
+
+    fn schema_layer_with_row_type() -> SyncStoreLayer {
+        let store = open_sync_memory_store();
+        let b = store.create_base_layer().unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            ROW_TYPE,
+            RDF_TYPE,
+            crate::consts::SYS_CLASS,
+        ))
+        .unwrap();
+        b.commit().unwrap()
+    }
+
+    fn add_shared_json_document(
+        b: &terminusdb_store_prolog::terminus_store::store::sync::SyncStoreLayerBuilder,
+        doc: &str,
+    ) {
+        b.add_value_triple(ValueTriple::new_node(doc, RDF_TYPE, ROW_TYPE))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(doc, CONTENT_PREDICATE, SHARED_JSON))
+            .unwrap();
+    }
+
+    fn shared_json_layer(doc_iris: &[&str], incomplete: bool) -> SyncStoreLayer {
+        let store = open_sync_memory_store();
+        let base_builder = store.create_base_layer().unwrap();
+        if incomplete {
+            base_builder
+                .add_value_triple(ValueTriple::new_string_value(
+                    EXISTING_NONDOC,
+                    JSON_X,
+                    "already visible",
+                ))
+                .unwrap();
+        }
+        let base = base_builder.commit().unwrap();
+        let b = base.open_write().unwrap();
+        for doc in doc_iris {
+            add_shared_json_document(&b, doc);
+        }
+        if incomplete {
+            b.add_value_triple(ValueTriple::new_node(
+                DOC_INCOMPLETE,
+                JSON_CHILD,
+                EXISTING_NONDOC,
+            ))
+            .unwrap();
+        }
+        b.add_value_triple(ValueTriple::new_string_value(SHARED_JSON, JSON_X, "shared"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(SHARED_JSON, JSON_CHILD, CHILD_JSON))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(CHILD_JSON, JSON_Y, "nested"))
+            .unwrap();
+        b.commit().unwrap()
+    }
+
+    #[test]
+    fn shared_json_closure_uses_complete_owner() {
+        let schema = schema_layer_with_row_type();
+        let instance = shared_json_layer(&[DOC_INCOMPLETE, DOC_COMPLETE], true);
+        let rows = added_document_delta_rows(
+            &schema,
+            &instance,
+            vec![DOC_INCOMPLETE.to_string(), DOC_COMPLETE.to_string()],
+        )
+        .unwrap();
+
+        let incomplete_id = instance.subject_id(DOC_INCOMPLETE).unwrap();
+        let complete_id = instance.subject_id(DOC_COMPLETE).unwrap();
+        let shared_json_id = instance.subject_id(SHARED_JSON).unwrap();
+        let json_x_id = instance.predicate_id(JSON_X).unwrap();
+
+        assert!(rows.iter().all(|(doc, _, _, _)| *doc != incomplete_id));
+        assert!(rows.iter().any(|(doc, subject, predicate, _)| {
+            *doc == complete_id && *subject == shared_json_id && *predicate == json_x_id
+        }));
+    }
+
+    #[test]
+    fn shared_json_closure_is_not_duplicated_across_complete_owners() {
+        let schema = schema_layer_with_row_type();
+        let instance = shared_json_layer(&[DOC_COMPLETE, DOC_SECOND], false);
+        let rows = added_document_delta_rows(
+            &schema,
+            &instance,
+            vec![DOC_COMPLETE.to_string(), DOC_SECOND.to_string()],
+        )
+        .unwrap();
+
+        let mut copied_triples = HashSet::new();
+        for (_, subject, predicate, object) in rows {
+            assert!(copied_triples.insert((subject, predicate, object)));
+        }
+    }
 }
