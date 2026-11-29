@@ -1254,11 +1254,23 @@ mod embedding_change_tests {
         let incomplete_id = instance.subject_id(DOC_INCOMPLETE).unwrap();
         let complete_id = instance.subject_id(DOC_COMPLETE).unwrap();
         let shared_json_id = instance.subject_id(SHARED_JSON).unwrap();
+        let child_json_id = instance.subject_id(CHILD_JSON).unwrap();
         let json_x_id = instance.predicate_id(JSON_X).unwrap();
+        let json_y_id = instance.predicate_id(JSON_Y).unwrap();
+        let json_child_id = instance.predicate_id(JSON_CHILD).unwrap();
 
         assert!(rows.iter().all(|(doc, _, _, _)| *doc != incomplete_id));
         assert!(rows.iter().any(|(doc, subject, predicate, _)| {
             *doc == complete_id && *subject == shared_json_id && *predicate == json_x_id
+        }));
+        assert!(rows.iter().any(|(doc, subject, predicate, object)| {
+            *doc == complete_id
+                && *subject == shared_json_id
+                && *predicate == json_child_id
+                && *object == child_json_id
+        }));
+        assert!(rows.iter().any(|(doc, subject, predicate, _)| {
+            *doc == complete_id && *subject == child_json_id && *predicate == json_y_id
         }));
     }
 
@@ -1273,6 +1285,7 @@ mod embedding_change_tests {
         )
         .unwrap();
 
+        assert!(!rows.is_empty());
         let mut copied_triples = HashSet::new();
         for (_, subject, predicate, object) in rows {
             assert!(copied_triples.insert((subject, predicate, object)));
