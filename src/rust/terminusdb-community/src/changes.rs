@@ -8,7 +8,7 @@ use swipl::{atom, predicates, prelude::Atom, result::PrologError};
 use terminusdb_store_prolog::terminus_store::store::sync::SyncStoreLayer;
 
 use crate::{
-    consts::{RdfIds, SysIds, RDF_TYPE, SYS_JSON_DOCUMENT},
+    consts::{RdfIds, SysIds, RDF_NIL, RDF_TYPE, SYS_JSON_DOCUMENT},
     schema::SchemaQueryContext,
     terminus_store::Layer,
     types::{transaction_instance_layer, transaction_schema_layer},
@@ -286,6 +286,7 @@ fn added_document_delta_rows(
         .map(|triple| triple.subject)
         .collect();
 
+    let rdf_nil_id = instance.subject_id(RDF_NIL);
     let mut owners: HashMap<u64, u64> = HashMap::new();
     let mut incomplete_docs: HashSet<u64> = HashSet::new();
     for doc_iri in doc_iris {
@@ -304,6 +305,9 @@ fn added_document_delta_rows(
 
             for triple in instance.triples_s(id) {
                 if triple.predicate == rdf_type_id {
+                    continue;
+                }
+                if Some(triple.object) == rdf_nil_id {
                     continue;
                 }
                 if let Some(true) = instance.id_object_is_node(triple.object) {
