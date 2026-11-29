@@ -166,10 +166,11 @@ strip_changed_valuehash_subdocument_ids(Context, JSON_In, JSON_Out, Stripped) :-
 strip_changed_valuehash_ids(_Schema, _Prefixes, _Class, JSON_In, JSON_Out, JSON_Out) :-
     JSON_In == JSON_Out,
     !.
-strip_changed_valuehash_ids(Schema, Prefixes, Class, JSON_In, JSON_Out, Stripped) :-
+strip_changed_valuehash_ids(Schema, Prefixes, Declared_Class, JSON_In, JSON_Out, Stripped) :-
     is_dict(JSON_In),
     is_dict(JSON_Out),
     !,
+    effective_document_class(Schema, Declared_Class, JSON_In, JSON_Out, Class),
     dict_pairs(JSON_Out, json, Pairs),
     maplist(strip_changed_valuehash_pair(Schema, Prefixes, Class, JSON_In),
             Pairs, Stripped_Pairs),
@@ -188,9 +189,10 @@ strip_changed_valuehash_ids(Schema, Prefixes, Class, JSON_In, JSON_Out, Stripped
     ).
 strip_changed_valuehash_ids(_Schema, _Prefixes, _Class, _JSON_In, JSON_Out, JSON_Out).
 
-strip_valuehash_subdocument_ids(Schema, Prefixes, Class, JSON_In, Stripped) :-
+strip_valuehash_subdocument_ids(Schema, Prefixes, Declared_Class, JSON_In, Stripped) :-
     is_dict(JSON_In),
     !,
+    effective_document_class(Schema, Declared_Class, JSON_In, JSON_In, Class),
     dict_pairs(JSON_In, json, Pairs),
     maplist(strip_valuehash_subdocument_pair(Schema, Prefixes, Class),
             Pairs, Stripped_Pairs),
@@ -233,22 +235,23 @@ property_subdocument_class(Schema, Class, Key, Element_Class) :-
     schema_class_predicate_type(Schema, Class, Predicate, Descriptor),
     descriptor_subdocument_class(Schema, Descriptor, Element_Class).
 
-descriptor_subdocument_class(Schema, class(Class), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, optional(Class), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, cardinality(Class, _, _), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, set(Class), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, set(Class, _, _), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, list(Class), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, array(Class, _), Class) :-
-    schema_is_subdocument(Schema, Class).
-descriptor_subdocument_class(Schema, table(Class), Class) :-
-    schema_is_subdocument(Schema, Class).
+descriptor_subdocument_class(_Schema, class(Class), Class).
+descriptor_subdocument_class(_Schema, optional(Class), Class).
+descriptor_subdocument_class(_Schema, cardinality(Class, _, _), Class).
+descriptor_subdocument_class(_Schema, set(Class), Class).
+descriptor_subdocument_class(_Schema, set(Class, _, _), Class).
+descriptor_subdocument_class(_Schema, list(Class), Class).
+descriptor_subdocument_class(_Schema, array(Class, _), Class).
+descriptor_subdocument_class(_Schema, table(Class), Class).
+
+effective_document_class(Schema, _Declared_Class, JSON_In, JSON_Out, Class) :-
+    (   get_dict('@type', JSON_Out, Type)
+    ->  true
+    ;   get_dict('@type', JSON_In, Type)
+    ),
+    catch(prefix_expand_schema(Type, Schema, Class), _, fail),
+    !.
+effective_document_class(_Schema, Declared_Class, _JSON_In, _JSON_Out, Declared_Class).
 
 strip_valuehash_identity(Schema, Prefixes, Dict, Stripped) :-
     (   get_dict('@type', Dict, Type),
