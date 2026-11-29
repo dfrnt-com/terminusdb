@@ -5,6 +5,7 @@ use std::{
 
 use swipl::prelude::PrologText;
 use swipl::{atom, predicates, prelude::Atom, result::PrologError};
+use terminusdb_store_prolog::terminus_store::layer::ObjectType;
 use terminusdb_store_prolog::terminus_store::store::sync::SyncStoreLayer;
 
 use crate::{
@@ -55,6 +56,13 @@ fn is_document_type(
 fn is_content_addressed_json(iri: &str) -> bool {
     iri.starts_with("terminusdb:///json/JSON/SHA1/")
         || iri.starts_with("terminusdb:///json/Cons/SHA1/")
+}
+
+fn is_content_addressed_json_object(instance: &SyncStoreLayer, object: u64) -> bool {
+    match instance.id_object(object) {
+        Some(ObjectType::Node(iri)) => is_content_addressed_json(&iri),
+        _ => false,
+    }
 }
 
 fn document_type_context(
@@ -422,7 +430,7 @@ fn added_document_delta_rows(
 /// subject is still referenced by another target document. Other nested
 /// non-document nodes force a document merge fallback because their
 /// reference lifecycle is not provable here.
-fn changed_document_root_delta_rows(
+fn changed_document_delta_rows(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
     doc_iris: Vec<String>,
@@ -549,6 +557,53 @@ fn changed_document_root_delta_rows(
     let mut doc_ids: Vec<u64> = grouped.keys().copied().collect();
     doc_ids.sort_by_key(|id| instance.id_subject(*id).unwrap_or_default());
 
+    let mut emitted_closure_triples: HashSet<(u64, u64, u64)> = grouped
+        .values()
+        .flat_map(|triples| triples.iter())
+        .filter(|(operation, _, _, _)| *operation == DELTA_ADDITION)
+        .map(|(_, subject, predicate, object)| (*subject, *predicate, *object))
+        .collect();
+    let mut closure_rows: HashMap<u64, Vec<(u64, u64, u64, u64)>> = HashMap::new();
+    for doc_id in &doc_ids {
+        if unsafe_docs.contains(doc_id) {
+            continue;
+        }
+        let mut closure_roots = HashSet::new();
+        if let Some(triples) = grouped.get(doc_id) {
+            for (operation, _, _, object) in triples {
+                if *operation == DELTA_ADDITION
+                    && is_content_addressed_json_object(instance, *object)
+                {
+                    closure_roots.insert(*object);
+                }
+            }
+        }
+
+        let mut visited = closure_roots.clone();
+        let mut visit_next: Vec<u64> = closure_roots.into_iter().collect();
+        while let Some(node) = visit_next.pop() {
+            for triple in instance.triples_s(node) {
+                if emitted_closure_triples.insert((triple.subject, triple.predicate, triple.object))
+                {
+                    closure_rows.entry(*doc_id).or_default().push((
+                        DELTA_ADDITION,
+                        triple.subject,
+                        triple.predicate,
+                        triple.object,
+                    ));
+                }
+                if is_content_addressed_json_object(instance, triple.object)
+                    && visited.insert(triple.object)
+                {
+                    visit_next.push(triple.object);
+                }
+            }
+        }
+    }
+    for (doc_id, triples) in closure_rows {
+        grouped.entry(doc_id).or_default().extend(triples);
+    }
+
     let mut rows = Vec::new();
     for doc_id in doc_ids {
         if unsafe_docs.contains(&doc_id) {
@@ -569,7 +624,7 @@ struct DeltaRowsState {
     layer: SyncStoreLayer,
 }
 
-struct RootDeltaRowsState {
+struct DeltaRowsWithOperationState {
     rows: Vec<(u64, u64, u64, u64, u64)>,
     layer: SyncStoreLayer,
 }
@@ -715,16 +770,20 @@ predicates! {
         }
     }
 
-    /// Nondet predicate that streams root-owned addition and removal triples
-    /// for changed documents. Operation is 1 for addition and 2 for removal.
-    /// Documents whose delta reaches non-document nodes are omitted so the
-    /// caller can use document merge logic for those sharing-sensitive cases.
+    /// Nondet predicate that streams root triples and immutable sys:JSON
+    /// interior triples for changed documents. Operation is 1 for addition
+    /// and 2 for removal. Addition rows include the visible closure of reused
+    /// content-addressed JSON so a target that dropped its last reference can
+    /// reconstruct the payload. Interior removal rows are conditional: the
+    /// caller must retain a removal whose subject is still reachable from
+    /// another target document. Documents whose delta reaches mutable nested
+    /// non-document nodes are omitted for document merge fallback.
     ///
-    /// Signature: changed_document_root_delta_triple(+Transaction,
+    /// Signature: changed_document_delta_triple(+Transaction,
     /// +DocumentIRIs, -DocumentIRI, -Operation, -SubjectId, -PredicateId,
     /// -ObjectId)
     #[module("$changes")]
-    nondet fn changed_document_root_delta_triple<RootDeltaRowsState>(context, transaction_term, doc_iris_term, doc_term, operation_term, subject_id_term, predicate_id_term, object_id_term) {
+    nondet fn changed_document_delta_triple<DeltaRowsWithOperationState>(context, transaction_term, doc_iris_term, doc_term, operation_term, subject_id_term, predicate_id_term, object_id_term) {
         setup => {
             let schema_layer = transaction_schema_layer(context, transaction_term)?;
             let instance_layer = transaction_instance_layer(context, transaction_term)?;
@@ -734,18 +793,18 @@ predicates! {
                         .term_list_iter(doc_iris_term)
                         .map(|t| t.get_ex::<PrologText>().map(|t| t.into_inner()))
                         .collect::<Result<_, _>>()?;
-                    let rows = context.try_or_die(changed_document_root_delta_rows(&schema_layer, &instance_layer, doc_iris))?;
+                    let rows = context.try_or_die(changed_document_delta_rows(&schema_layer, &instance_layer, doc_iris))?;
                     if rows.is_empty() {
                         Err(PrologError::Failure)
                     } else {
-                        Ok(Some(RootDeltaRowsState { rows, layer: instance_layer }))
+                        Ok(Some(DeltaRowsWithOperationState { rows, layer: instance_layer }))
                     }
                 },
                 _ => Err(PrologError::Failure)
             }
         },
         call(state) => {
-            let RootDeltaRowsState{rows, layer} = state;
+            let DeltaRowsWithOperationState{rows, layer} = state;
             if let Some((doc_id, operation, subject, predicate, object)) = rows.pop() {
                 let doc_iri = layer.id_subject(doc_id).expect("id was not in dictionary");
                 doc_term.unify(doc_iri)?;
@@ -1020,7 +1079,7 @@ pub fn register() {
     register_changed_document_id();
     register_changed_document_id_filtered();
     register_added_document_delta_triple();
-    register_changed_document_root_delta_triple();
+    register_changed_document_delta_triple();
     register_collect_changed_documents();
     register_collect_changed_documents_filtered();
     register_collect_changed_embedding_types();
@@ -1324,6 +1383,8 @@ mod detector_tests {
     const SHARED_DOC: &str = "http://example.com/instance/shared";
     const JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0001";
     const NEW_JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0002";
+    const REUSED_JSON_NODE: &str =
+        "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0003";
     const CONS_NODE: &str = "http://example.com/instance/cons";
     const ARRAY_NODE: &str = "http://example.com/instance/array";
     const CONTENT_PREDICATE: &str = "http://example.com/schema#content";
@@ -1417,6 +1478,24 @@ mod detector_tests {
         .unwrap();
         b.add_value_triple(ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"))
             .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONTAINER_DOC,
+            CONTENT_PREDICATE,
+            REUSED_JSON_NODE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            REUSED_JSON_NODE,
+            RDF_TYPE,
+            crate::consts::SYS_JSON,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(
+            REUSED_JSON_NODE,
+            JSON_X,
+            "reused",
+        ))
+        .unwrap();
         b.add_value_triple(ValueTriple::new_node(
             CONTAINER_DOC,
             RDF_TYPE,
@@ -1524,8 +1603,8 @@ mod detector_tests {
             .unwrap();
         let layer = b.commit().unwrap();
 
-        let rows = changed_document_root_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()])
-            .unwrap();
+        let rows =
+            changed_document_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()]).unwrap();
         let old_json_id = layer.subject_id(JSON_NODE).unwrap();
         let new_json_id = layer.subject_id(NEW_JSON_NODE).unwrap();
         let json_x_id = layer.predicate_id(JSON_X).unwrap();
@@ -1534,6 +1613,36 @@ mod detector_tests {
         }));
         assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
             *operation == DELTA_ADDITION && *subject == new_json_id && *predicate == json_x_id
+        }));
+    }
+
+    #[test]
+    fn reused_json_payload_is_emitted_for_reconstruction() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        b.remove_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            CONTENT_PREDICATE,
+            JSON_NODE,
+        ))
+        .unwrap();
+        b.remove_value_triple(ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"))
+            .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            NORMAL_DOC,
+            CONTENT_PREDICATE,
+            REUSED_JSON_NODE,
+        ))
+        .unwrap();
+        let layer = b.commit().unwrap();
+
+        let rows =
+            changed_document_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()]).unwrap();
+        let reused_json_id = layer.subject_id(REUSED_JSON_NODE).unwrap();
+        let json_x_id = layer.predicate_id(JSON_X).unwrap();
+        assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
+            *operation == DELTA_ADDITION && *subject == reused_json_id && *predicate == json_x_id
         }));
     }
 
@@ -1548,8 +1657,8 @@ mod detector_tests {
             .unwrap();
         let layer = b.commit().unwrap();
 
-        let rows = changed_document_root_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()])
-            .unwrap();
+        let rows =
+            changed_document_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()]).unwrap();
         assert!(rows.is_empty());
     }
 
