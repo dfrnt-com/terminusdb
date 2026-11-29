@@ -160,10 +160,33 @@ is_list(List) =>
     Hash = hash(["List("], Rdf_Nil),
     json_list_triple(Rev, Hash, Triple_Or_Hash).
 json_subdocument_triple(Val, Triple_Or_Hash) =>
-    format(string(Val_Quoted), "~q", [Val]),
+    json_scalar_hash_value(Val, Hash_Value),
+    format(string(Val_Quoted), "~q", [Hash_Value]),
     json_pieces_hash([")", Val_Quoted, "val("], Hash),
     json_type_rdf_type(Val, Rdf_Val),
     Triple_Or_Hash = hash(Hash, Rdf_Val).
+
+json_scalar_hash_value(Number^^Type, Canonical) :-
+    global_prefix_expand(xsd:decimal, Type),
+    !,
+    (   integer(Number)
+    ->  Canonical = Number
+    ;   float(Number)
+    ->  Rational is rationalize(Number),
+        json_decimal_rational_hash(Rational, Canonical)
+    ;   rational(Number)
+    ->  json_decimal_rational_hash(Number, Canonical)
+    ;   Canonical = Number^^Type
+    ).
+json_scalar_hash_value(Value, Value).
+
+json_decimal_rational_hash(Rational, Canonical) :-
+    rational(Rational, Numerator, Denominator),
+    Denominator =\= 0,
+    (   Denominator =:= 1
+    ->  Canonical = Numerator
+    ;   Canonical is Numerator rdiv Denominator
+    ).
 
 json_list_triple(Nil, hash(Pieces, Node), Triple_Or_Hash),
 Nil == [] =>
@@ -352,6 +375,20 @@ test(unescape_at_prefixed_keys_inside_lists,[]) :-
     get_dict('@id', Row, "x"),
     get_dict(nested, Row, [Nested]),
     get_dict('@type', Nested, "y").
+
+test(integral_decimal_hash_matches_integer,[]) :-
+    Decimal_Type = 'http://www.w3.org/2001/XMLSchema#decimal',
+    json_subdocument_triple(2627^^Decimal_Type, hash(Decimal_Hash, _)),
+    json_subdocument_triple(2627r1^^Decimal_Type, hash(Rational_Hash, _)),
+    json_subdocument_triple(2627, hash(Integer_Hash, _)),
+    Decimal_Hash = Integer_Hash,
+    Rational_Hash = Integer_Hash.
+
+test(fractional_decimal_hash_is_canonical,[]) :-
+    Decimal_Type = 'http://www.w3.org/2001/XMLSchema#decimal',
+    json_subdocument_triple(3.5^^Decimal_Type, hash(Float_Hash, _)),
+    json_subdocument_triple(7r2^^Decimal_Type, hash(Rational_Hash, _)),
+    Float_Hash = Rational_Hash.
 
 test(generate_data_triples,[]) :-
     JSON = json{
