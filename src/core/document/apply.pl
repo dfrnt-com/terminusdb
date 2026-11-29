@@ -22,6 +22,7 @@
 :- use_module(core(document/schema), [schema_class_predicate_type/4, schema_is_subdocument/2,
                                    schema_key_descriptor/4]).
 :- use_module(core(document/normalize)).
+:- use_module(core(triple), [database_schema/2]).
 :- use_module(core(transaction/database)).
 
 % apply_diff(+Context, +Diff, Conflict ,Options)
