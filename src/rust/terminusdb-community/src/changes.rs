@@ -1444,30 +1444,41 @@ mod detector_tests {
             .collect()
     }
 
-    #[test]
-    fn json_list_and_array_nodes_map_to_containing_document() {
+    fn assert_nested_change_maps_to_document(removal: ValueTriple, addition: ValueTriple) {
         let schema = detector_schema_layer();
         let base = detector_base_layer();
         let b = base.open_write().unwrap();
-        for triple in [
-            ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"),
-            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "old"),
-            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"),
-        ] {
-            b.remove_value_triple(triple).unwrap();
-        }
-        for triple in [
-            ValueTriple::new_string_value(JSON_NODE, JSON_X, "new"),
-            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "new"),
-            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "new"),
-        ] {
-            b.add_value_triple(triple).unwrap();
-        }
+        b.remove_value_triple(removal).unwrap();
+        b.add_value_triple(addition).unwrap();
         let layer = b.commit().unwrap();
 
         let changes = change_kinds(&schema, &layer);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes.get(NORMAL_DOC), Some(&"changed"));
+    }
+
+    #[test]
+    fn json_node_change_maps_to_containing_document() {
+        assert_nested_change_maps_to_document(
+            ValueTriple::new_string_value(JSON_NODE, JSON_X, "old"),
+            ValueTriple::new_string_value(JSON_NODE, JSON_X, "new"),
+        );
+    }
+
+    #[test]
+    fn rdf_list_node_change_maps_to_containing_document() {
+        assert_nested_change_maps_to_document(
+            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "old"),
+            ValueTriple::new_string_value(CONS_NODE, crate::consts::RDF_FIRST, "new"),
+        );
+    }
+
+    #[test]
+    fn array_node_change_maps_to_containing_document() {
+        assert_nested_change_maps_to_document(
+            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "old"),
+            ValueTriple::new_string_value(ARRAY_NODE, JSON_X, "new"),
+        );
     }
 
     #[test]
