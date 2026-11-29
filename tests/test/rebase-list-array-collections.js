@@ -212,6 +212,7 @@ describe('rebase-list-array-collections', function () {
     expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
     expect(skus(doc).sort()).to.deep.equal(['B', 'R'])
+    expect(doc.body.variants.find(v => v.sku === 'B').price).to.equal(21)
   })
 
   it('mixed List and Set: ours removes a Set element, theirs adds one', async function () {

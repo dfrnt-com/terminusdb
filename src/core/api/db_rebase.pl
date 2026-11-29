@@ -278,24 +278,54 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     maplist(owned_cells(Out_Map, Cell_Set), Candidates, Owned_Lists),
     append(Owned_Lists, Owned),
     sort(Owned, Owned_Sorted),
-    length(Owned, Owned_Length),
-    length(Cells, Cells_Length),
     Owned_Sorted == Cells,
-    Owned_Length = Cells_Length,
     maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
-    findall(Root, (member(Root-Owned, Candidate_Owned), Owned \== []), Roots0),
+    findall(Cell-Owner,
+            (   member(Cell, Cells),
+                nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner)),
+            Ownership),
+    length(Ownership, Cells_Length),
+    length(Cells, Cells_Length),
+    findall(Owner, member(_-Owner, Ownership), Roots0),
     sort(Roots0, Roots),
     Roots \== [].
 
-% A rewritten document keeps its rdf:type triple out of the delta, while a
-% deleted document has already removed it from the layer. Types therefore
-% come from the commit layer first and the deleted type edge second.
+% Deleted documents carry their type only in the removed delta edge.
 node_type_delta_or_layer(Edges, Layer, Node, Type) :-
     rdf_type_uri(Type_Predicate),
     (   xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type)
     ;   member(Node-Type_Predicate-Type, Edges)).
 
 candidate_owned(Candidate, Owned, Candidate-Owned).
+
+% The delta contains the severed referrer edge and the owned document edge,
+% so outer referrers can reach cells owned by an inner document. Assign each
+% cell to the innermost candidate; unrelated shared ownership stays ambiguous.
+nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner) :-
+    findall(Root,
+            (   member(Root-Owned, Candidate_Owned),
+                memberchk(Cell, Owned)),
+            Owners),
+    findall(Inner,
+            (   member(Inner, Owners),
+                \+ (   member(Outer, Owners),
+                       Outer \== Inner,
+                       reaches_node(Out_Map, Outer, Inner))),
+            [Owner]).
+
+reaches_node(Out_Map, Start, Target) :-
+    reaches_node(Out_Map, Start, Target, _{}).
+
+reaches_node(_, Node, Node, _) :-
+    atom(Node),
+    !.
+reaches_node(Out_Map, Node, Target, Seen) :-
+    atom(Node),
+    \+ get_dict(Node, Seen, _),
+    put_dict(Node, Seen, true, Seen1),
+    get_dict(Node, Out_Map, Objects),
+    member(Object, Objects),
+    reaches_node(Out_Map, Object, Target, Seen1).
 
 outgoing_map(Edges, Map) :-
     foldl(outgoing_step, Edges, _{}, Map).
