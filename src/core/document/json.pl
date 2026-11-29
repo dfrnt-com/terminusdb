@@ -13616,7 +13616,7 @@ test(document_valuehash_set_canonical,
 test(valuehash_set_members_distinguish_numeric_datatypes, []) :-
     Integer_Member = json{'@type':'http://www.w3.org/2001/XMLSchema#integer','@value':1},
     Decimal_Member = json{'@type':'http://www.w3.org/2001/XMLSchema#decimal','@value':1.0},
-    Set = json{'@container':'@set','@value':[Decimal_Member,Integer_Member]},
+    Set = json{'@container':"@set",'@value':[Decimal_Member,Integer_Member]},
 
     findall(Value, get_value(Set, json{}, Value), Values),
 
