@@ -202,15 +202,14 @@ commit_change_buckets(Repo_Context, Branch_Descriptor, Base_Commit_Id,
     ;   effective_commit_graph_layer(Repo_Context, Base_Commit_Id, instance, Base_Layer0)
     ->  Base_Layer = Base_Layer0
     ;   Base_Layer = none),
-    (   squashed_delta_transaction(Repo_Context, Branch_Descriptor, Base_Layer,
-                                   Head_Commit_Id, Delta_Transaction),
-        '$changes':collect_changed_documents(Delta_Transaction,
-                                             Added_Strings, Changed_Strings,
-                                             Deleted_Strings)
-    ->  true
-    ;   Added_Strings = [],
-        Changed_Strings = [],
-        Deleted_Strings = []),
+    % Strict conflict detection relies on these buckets to prove writes do
+    % not intersect; a squash or collection failure must surface as an error
+    % rather than masquerade as an empty segment.
+    squashed_delta_transaction(Repo_Context, Branch_Descriptor, Base_Layer,
+                               Head_Commit_Id, Delta_Transaction),
+    '$changes':collect_changed_documents(Delta_Transaction,
+                                         Added_Strings, Changed_Strings,
+                                         Deleted_Strings),
     maplist(atom_string, Added_Unsorted, Added_Strings),
     maplist(atom_string, Changed_Unsorted, Changed_Strings),
     maplist(atom_string, Removed_Unsorted, Deleted_Strings),
