@@ -1646,6 +1646,29 @@ mod detector_tests {
     }
 
     #[test]
+    fn shared_reference_retarget_reports_referring_document() {
+        let schema = detector_schema_layer();
+        let base = detector_base_layer();
+        let b = base.open_write().unwrap();
+        b.remove_value_triple(ValueTriple::new_node(
+            CONTAINER_DOC,
+            REF_PREDICATE,
+            SHARED_DOC,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            CONTAINER_DOC,
+            REF_PREDICATE,
+            "http://example.com/instance/other-shared",
+        ))
+        .unwrap();
+        let layer = b.commit().unwrap();
+
+        let changes = change_kinds(&schema, &layer);
+        assert_eq!(changes.get(CONTAINER_DOC), Some(&"changed"));
+    }
+
+    #[test]
     fn shared_document_change_propagates_to_referring_document() {
         let schema = detector_schema_layer();
         let base = detector_base_layer();
