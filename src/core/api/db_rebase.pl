@@ -269,7 +269,7 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     findall(Node, member(Node-_-_, Edges), Nodes0),
     sort(Nodes0, Nodes),
     findall(Candidate, (member(Candidate, Nodes),
-                        node_type_layer(Layer, Candidate, Type),
+                        node_type_delta_or_layer(Edges, Layer, Candidate, Type),
                         is_schema_simple_class(Schema, Type),
                         \+ schema_is_subdocument(Schema, Type)),
             Candidates0),
@@ -287,11 +287,13 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     sort(Roots0, Roots),
     Roots \== [].
 
-% A rewritten document keeps its rdf:type triple out of the delta, so types
-% resolve against the commit layer, which reads as its full stack.
-node_type_layer(Layer, Node, Type) :-
+% A rewritten document keeps its rdf:type triple out of the delta, while a
+% deleted document has already removed it from the layer. Types therefore
+% come from the commit layer first and the deleted type edge second.
+node_type_delta_or_layer(Edges, Layer, Node, Type) :-
     rdf_type_uri(Type_Predicate),
-    xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type).
+    (   xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type)
+    ;   member(Node-Type_Predicate-Type, Edges)).
 
 candidate_owned(Candidate, Owned, Candidate-Owned).
 
@@ -516,11 +518,7 @@ rebase_conflict_plans(Our_Repo_Context, Their_Repo_Context,
         commit_change_buckets(Their_Repo_Context, Their_Ref_Descriptor,
                               Base_Commit_Id, Their_Commit_Id, Their_Buckets),
         bucket_overlaps(Our_Buckets, Their_Buckets, Bucket_Overlaps),
-        % A document whose target writes cancel inside the segment has no net bucket,
-% but replaying its transient states can still collide with a source write.
-% The per-commit scan stays at id level; only a collision materializes the
-% endpoint document.
-noop_write_overlaps(Our_Repo_Context, Our_Branch_History,
+        noop_write_overlaps(Our_Repo_Context, Our_Branch_History,
                             Our_Buckets, Their_Buckets, Noop_Overlaps),
         append(Bucket_Overlaps, Noop_Overlaps, Overlaps0),
         sort(Overlaps0, Overlaps),
@@ -614,6 +612,12 @@ overlap_document_plan(Base_Context, Our_Head_Context, Their_Head_Context,
     (   Our_Kind == noop
     ->  Final_Document = Their_Document,
         Events = []
+    ;   Our_Document == Base_Document
+    ->  Final_Document = Their_Document,
+        Events = []
+    ;   Their_Document == Base_Document
+    ->  Final_Document = Our_Document,
+        Events = []
     ;   Our_Kind == removed,
         Their_Kind == removed
     ->  Final_Document = missing,
@@ -622,17 +626,17 @@ overlap_document_plan(Base_Context, Our_Head_Context, Their_Head_Context,
         Our_Document == Their_Document
     ->  Final_Document = Our_Document,
         Events = []
-    ;   Our_Kind \== Their_Kind
-    ->  strict_overlap_conflict(Schema, Prefixes, Base_Document,
-                                Their_Document, Our_Document, Root)
     ;   resolution_winner(Resolution, Root, Winner),
         (   Winner == error
         ->  strict_overlap_conflict(Schema, Prefixes, Base_Document,
                                     Their_Document, Our_Document, Root)
         ;   Winner == merge
-        ->  merge_document_with_resolution(Schema, Prefixes, Base_Document,
-                                           Their_Document, Our_Document,
-                                           merge, Final_Document, Events)
+        ->  (   Our_Kind \== Their_Kind
+            ->  strict_overlap_conflict(Schema, Prefixes, Base_Document,
+                                        Their_Document, Our_Document, Root)
+            ;   merge_document_with_resolution(Schema, Prefixes, Base_Document,
+                                               Their_Document, Our_Document,
+                                               merge, Final_Document, Events))
         ;   Winner == ours
         ->  Final_Document = Their_Document,
             Events = [resolution([], ours)]
@@ -797,7 +801,16 @@ prepare_rebase_contract(System_DB, Auth, Our_Branch_Descriptor,
                           Original_Our_Head, Their_Commit_Id,
                           Optional_Common_Commit_Id,
                           Our_Branch_History, Their_Branch_History,
-                          Resolution, Document_Plans),
+                          Resolution, Conflict_Plans),
+
+    % Endpoint documents are valid only against the target head schema. A
+    % target migration may rewrite them into that shape, so replaying them
+    % before the migration produces states the migration never wrote. Strict
+    % overlap detection above still rejects or validates the net collision;
+    % schema-changing segments use the per-commit merge states instead.
+    (   segment_writes_schema(Our_Repo_Context, Our_Branch_History)
+    ->  Document_Plans = []
+    ;   Document_Plans = Conflict_Plans),
 
     (   Our_Branch_History = []
     % yay we're done! All commits are known to us, no need to do a thing

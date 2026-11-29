@@ -199,11 +199,11 @@ describe('rebase-list-array-collections', function () {
     }))
     await request(agent.put(`/api/document/admin/${local}/local/branch/other?author=a&message=other`).send({
       ...baseDoc(),
-      variants: [variant('R', 20), variant('B', 20)],
+      variants: [variant('R', 20), variant('B', 21)],
     }))
     await request(agent.put(`/api/document/admin/${local}/local/branch/main?author=a&message=main`).send({
       ...baseDoc(),
-      variants: [variant('B', 20), variant('R', 20)],
+      variants: [variant('B', 21), variant('R', 20)],
     }))
     const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
       rebase_from: `admin/${local}/local/branch/main`,

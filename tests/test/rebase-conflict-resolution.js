@@ -19,6 +19,7 @@ describe('rebase-conflict-resolution', function () {
       k: 'xsd:string',
       label: 'xsd:string',
       tags: { '@type': 'Set', '@class': 'xsd:string' },
+      items: { '@type': 'List', '@class': 'xsd:string' },
       payload: { '@type': 'Optional', '@class': 'sys:JSON' },
     },
   ]
@@ -170,6 +171,34 @@ describe('rebase-conflict-resolution', function () {
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
     expect(doc.body.req).to.equal('dflt')
     expect(doc.body.label).to.equal('other label')
+  })
+
+  it('replays target migrations before endpoint documents', async function () {
+    this.timeout(60000)
+    const local = await setup(
+      'target-migration',
+      { ...base, label: 'other label' },
+      { ...base, tags: ['x', 'z'] },
+    )
+    const migration = await request(agent.post(`/api/migration/admin/${local}/local/branch/other`).send({
+      author: 'a',
+      message: 'migration',
+      operations: [{
+        '@type': 'CreateClassProperty',
+        class: 'Thing',
+        property: 'req',
+        type: { '@type': 'Mandatory', '@class': 'xsd:string' },
+        default: 'dflt',
+      }],
+    }))
+    expect(migration.status, `migration status: ${JSON.stringify(migration.body)}`).to.equal(200)
+
+    const result = await rebase(local, 'merge')
+    expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
+    expect(doc.body.req).to.equal('dflt')
+    expect(doc.body.label).to.equal('other label')
+    expect(doc.body.tags.slice().sort()).to.deep.equal(['x', 'z'])
   })
 
   for (const winner of ['ours', 'theirs']) {
@@ -346,16 +375,35 @@ describe('rebase-conflict-resolution', function () {
     this.timeout(60000)
     const local = await setupBranches('insert-delete-net', null, async (branch, db) => {
       if (branch === 'other') {
-        await insertDoc(db, branch, { ...base, label: 'temporary' }, 'insert')
+        await insertDoc(db, branch, { ...base, label: 'temporary', items: ['a', 'b'] }, 'insert')
         await removeDoc(db, branch, 'Thing/t', 'delete')
       } else {
-        await insertDoc(db, branch, { ...base, label: 'source insert' }, 'insert')
+        await insertDoc(db, branch, { ...base, label: 'source insert', items: ['c', 'd'] }, 'insert')
       }
     })
     const result = await rebase(local)
     expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
     const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
     expect(doc.body.label).to.equal('source insert')
+    expect(doc.body.items).to.deep.equal(['c', 'd'])
+  })
+
+  it('converges a reverted List write with a source edit', async function () {
+    this.timeout(60000)
+    const listBase = { ...base, items: ['a'] }
+    const local = await setupBranches('reverted-list', listBase, async (branch, db) => {
+      if (branch === 'other') {
+        await write(db, branch, { ...listBase, items: ['b'] }, 'change list')
+        await write(db, branch, listBase, 'restore list')
+      } else {
+        await write(db, branch, { ...listBase, label: 'source label' }, 'source edit')
+      }
+    })
+    const result = await rebase(local)
+    expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Thing/t`))
+    expect(doc.body.label).to.equal('source label')
+    expect(doc.body.items).to.deep.equal(['a'])
   })
 
   it('converges deletion on both sides', async function () {
@@ -380,6 +428,28 @@ describe('rebase-conflict-resolution', function () {
       expect(result.status).to.equal(409)
       expect(result.body['api:error']['@type']).to.equal('api:RebaseMergeConflict')
       expect(result.body['api:error']['api:document']).to.equal('Thing/t')
+    })
+  }
+
+  for (const winner of ['ours', 'theirs']) {
+    it(`accepts ${winner} for delete-versus-write`, async function () {
+      this.timeout(60000)
+      const local = await setupBranches(`delete-write-${winner}`, base, async (branch, db) => {
+        if (branch === 'other') await removeDoc(db, branch, 'Thing/t', 'delete')
+        else await write(db, branch, { ...base, label: 'source label' }, 'write')
+      })
+      const result = await rebase(local, winner)
+      expect(result.status, `rebase status: ${JSON.stringify(result.body)}`).to.equal(200)
+      const credentials = Buffer.from([agent.user, agent.password].join(':')).toString('base64')
+      const response = await fetch(`${agent.baseUrl}/api/document/admin/${local}/local/branch/other?id=Thing/t`, {
+        headers: { Authorization: `Basic ${credentials}` },
+      })
+      if (winner === 'ours') {
+        expect(response.status).to.equal(200)
+        expect((await response.json()).label).to.equal('source label')
+      } else {
+        expect(await response.text()).to.include('Document not found')
+      }
     })
   }
 
