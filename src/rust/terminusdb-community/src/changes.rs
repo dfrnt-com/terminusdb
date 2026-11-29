@@ -303,6 +303,9 @@ fn added_document_delta_rows(
             owners.entry(id).or_insert(doc_id);
 
             for triple in instance.triples_s(id) {
+                if triple.predicate == rdf_type_id {
+                    continue;
+                }
                 if let Some(true) = instance.id_object_is_node(triple.object) {
                     let object_is_document = instance
                         .single_triple_sp(triple.object, rdf_type_id)
@@ -383,8 +386,10 @@ fn changed_document_root_delta_rows(
     let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut delta_types: HashMap<u64, HashSet<u64>> = HashMap::new();
     for (_, triple) in &delta_triples {
-        if let Some(true) = instance.id_object_is_node(triple.object) {
-            edges.entry(triple.subject).or_default().push(triple.object);
+        if triple.predicate != rdf_type_id {
+            if let Some(true) = instance.id_object_is_node(triple.object) {
+                edges.entry(triple.subject).or_default().push(triple.object);
+            }
         }
         if triple.predicate == rdf_type_id {
             delta_types
@@ -439,6 +444,9 @@ fn changed_document_root_delta_rows(
                 }
             }
             for triple in instance.triples_s(id) {
+                if triple.predicate == rdf_type_id {
+                    continue;
+                }
                 if let Some(true) = instance.id_object_is_node(triple.object) {
                     if !is_boundary_document(triple.object) {
                         visit_next.push(triple.object);
