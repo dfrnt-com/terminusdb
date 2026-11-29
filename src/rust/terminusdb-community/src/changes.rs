@@ -293,7 +293,7 @@ fn added_document_delta_rows(
 
     let rdf_nil_id = instance.subject_id(RDF_NIL);
     let mut owners: HashMap<u64, u64> = HashMap::new();
-    let mut json_nodes: HashSet<u64> = HashSet::new();
+    let mut json_owners: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut incomplete_docs: HashSet<u64> = HashSet::new();
     for doc_iri in doc_iris {
         let doc_id = match instance.subject_id(&doc_iri) {
@@ -308,6 +308,13 @@ fn added_document_delta_rows(
                 continue;
             }
             owners.entry(id).or_insert(doc_id);
+            if instance
+                .id_subject(id)
+                .map(|iri| is_content_addressed_json(&iri))
+                .unwrap_or(false)
+            {
+                json_owners.entry(id).or_default().insert(doc_id);
+            }
 
             for triple in instance.triples_s(id) {
                 if triple.predicate == rdf_type_id {
@@ -333,7 +340,7 @@ fn added_document_delta_rows(
                             .map(|iri| is_content_addressed_json(&iri))
                             .unwrap_or(false);
                         if object_is_json {
-                            json_nodes.insert(triple.object);
+                            json_owners.entry(triple.object).or_default().insert(doc_id);
                         } else if !added_type_subjects.contains(&triple.object) {
                             incomplete_docs.insert(doc_id);
                         }
@@ -358,8 +365,11 @@ fn added_document_delta_rows(
             ));
         }
     }
-    for (node, doc_id) in &owners {
-        if json_nodes.contains(node) {
+    for (node, owner_ids) in &json_owners {
+        if let Some(doc_id) = owner_ids
+            .iter()
+            .find(|doc_id| !incomplete_docs.contains(*doc_id))
+        {
             for triple in instance.triples_s(*node) {
                 grouped.entry(*doc_id).or_default().push((
                     triple.subject,
@@ -633,9 +643,12 @@ predicates! {
     }
 
     /// Nondet predicate that streams addition triples for documents added in
-    /// a squashed delta layer. Triples are grouped by owning document and use
-    /// numeric layer-local ids so Prolog can translate them once against the
-    /// source layer before inserting them into the target layer.
+    /// a squashed delta layer. Reused content-addressed sys:JSON nodes also
+    /// contribute their visible immutable closure, since those triples can be
+    /// absent from the source delta yet still be needed to reconstruct the
+    /// referenced payload in the target. Triples are grouped by owning document
+    /// and use numeric layer-local ids so Prolog can translate them once
+    /// against the source layer before inserting them into the target layer.
     ///
     /// Signature: added_document_delta_triple(+Transaction, +DocumentIRIs,
     /// -DocumentIRI, -SubjectId, -PredicateId, -ObjectId)
