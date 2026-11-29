@@ -355,9 +355,23 @@ fn added_document_delta_rows(
         return Ok(Vec::new());
     }
 
+    let mut canonical_json_owners: HashMap<u64, u64> = HashMap::new();
+    for (node, owner_ids) in &json_owners {
+        if let Some(doc_id) = owner_ids
+            .iter()
+            .filter(|doc_id| !incomplete_docs.contains(*doc_id))
+            .min()
+        {
+            canonical_json_owners.insert(*node, *doc_id);
+        }
+    }
+
     let mut grouped: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
     for triple in &additions {
-        if let Some(doc_id) = owners.get(&triple.subject) {
+        if let Some(doc_id) = canonical_json_owners
+            .get(&triple.subject)
+            .or_else(|| owners.get(&triple.subject))
+        {
             grouped.entry(*doc_id).or_default().push((
                 triple.subject,
                 triple.predicate,
@@ -365,18 +379,13 @@ fn added_document_delta_rows(
             ));
         }
     }
-    for (node, owner_ids) in &json_owners {
-        if let Some(doc_id) = owner_ids
-            .iter()
-            .find(|doc_id| !incomplete_docs.contains(*doc_id))
-        {
-            for triple in instance.triples_s(*node) {
-                grouped.entry(*doc_id).or_default().push((
-                    triple.subject,
-                    triple.predicate,
-                    triple.object,
-                ));
-            }
+    for (node, doc_id) in &canonical_json_owners {
+        for triple in instance.triples_s(*node) {
+            grouped.entry(*doc_id).or_default().push((
+                triple.subject,
+                triple.predicate,
+                triple.object,
+            ));
         }
     }
 
