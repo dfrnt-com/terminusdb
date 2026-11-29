@@ -1357,6 +1357,7 @@ mod detector_tests {
     const NORMAL_DOC: &str = "http://example.com/instance/normal";
     const CONTAINER_DOC: &str = "http://example.com/instance/container";
     const SHARED_DOC: &str = "http://example.com/instance/shared";
+    const OTHER_SHARED_DOC: &str = "http://example.com/instance/other-shared";
     const JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0001";
     const NEW_JSON_NODE: &str = "terminusdb:///json/JSON/SHA1/detectordetectordetectordetector0002";
     const REUSED_JSON_NODE: &str =
@@ -1490,6 +1491,18 @@ mod detector_tests {
             SHARED_DOC,
             NAME_PREDICATE,
             "old",
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_node(
+            OTHER_SHARED_DOC,
+            RDF_TYPE,
+            SHARED_DOC_TYPE,
+        ))
+        .unwrap();
+        b.add_value_triple(ValueTriple::new_string_value(
+            OTHER_SHARED_DOC,
+            NAME_PREDICATE,
+            "other",
         ))
         .unwrap();
         b.commit().unwrap()
@@ -1659,7 +1672,7 @@ mod detector_tests {
         b.add_value_triple(ValueTriple::new_node(
             CONTAINER_DOC,
             REF_PREDICATE,
-            "http://example.com/instance/other-shared",
+            OTHER_SHARED_DOC,
         ))
         .unwrap();
         let layer = b.commit().unwrap();
