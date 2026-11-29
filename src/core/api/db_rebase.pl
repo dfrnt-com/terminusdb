@@ -269,7 +269,8 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     findall(Node, member(Node-_-_, Edges), Nodes0),
     sort(Nodes0, Nodes),
     findall(Candidate, (member(Candidate, Nodes),
-                        node_type_delta_or_layer(Edges, Layer, Candidate, Type),
+                        node_types_delta_or_layer(Edges, Layer, Candidate, Types),
+                        member(Type, Types),
                         is_schema_simple_class(Schema, Type),
                         \+ schema_is_subdocument(Schema, Type)),
             Candidates0),
@@ -280,9 +281,10 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     sort(Owned, Owned_Sorted),
     Owned_Sorted == Cells,
     maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
+    maplist(candidate_reachable(Out_Map), Candidates, Reachable),
     findall(Cell-Owner,
             (   member(Cell, Cells),
-                nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner)),
+                nearest_cell_owner(Reachable, Candidate_Owned, Cell, Owner)),
             Ownership),
     length(Ownership, Cells_Length),
     length(Cells, Cells_Length),
@@ -291,18 +293,21 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     Roots \== [].
 
 % Deleted documents carry their type only in the removed delta edge.
-node_type_delta_or_layer(Edges, Layer, Node, Type) :-
+node_types_delta_or_layer(Edges, Layer, Node, Types) :-
     rdf_type_uri(Type_Predicate),
-    (   xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type)
-    ->  true
-    ;   memberchk(Node-Type_Predicate-Type, Edges)).
+    findall(Type,
+            xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type),
+            Layer_Types),
+    (   Layer_Types \== []
+    ->  Types = Layer_Types
+    ;   findall(Type, member(Node-Type_Predicate-Type, Edges), Types)).
 
 candidate_owned(Candidate, Owned, Candidate-Owned).
 
 % The delta contains the severed referrer edge and the owned document edge,
 % so outer referrers can reach cells owned by an inner document. Assign each
 % cell to the innermost candidate; unrelated shared ownership stays ambiguous.
-nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner) :-
+nearest_cell_owner(Reachable, Candidate_Owned, Cell, Owner) :-
     findall(Root,
             (   member(Root-Owned, Candidate_Owned),
                 memberchk(Cell, Owned)),
@@ -311,12 +316,12 @@ nearest_cell_owner(Out_Map, Candidate_Owned, Cell, Owner) :-
             (   member(Inner, Owners),
                 \+ (   member(Outer, Owners),
                        Outer \== Inner,
-                       reaches_node(Out_Map, Inner, Outer))),
+                       memberchk(Inner-Outer_Reached, Reachable),
+                       get_dict(Outer, Outer_Reached, _))),
             [Owner]).
 
-reaches_node(Out_Map, Start, Target) :-
-    reachable_nodes(Out_Map, [Start], _{}, Reached),
-    get_dict(Target, Reached, _).
+candidate_reachable(Out_Map, Candidate, Candidate-Reached) :-
+    reachable_nodes(Out_Map, [Candidate], _{}, Reached).
 
 reachable_nodes(_, [], Reached, Reached).
 reachable_nodes(Out_Map, [Node|Rest], Seen, Reached) :-
