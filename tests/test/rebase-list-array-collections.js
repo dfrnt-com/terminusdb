@@ -183,6 +183,48 @@ describe('rebase-list-array-collections', function () {
     })
   }
 
+  // One commit can rewrite collections on several documents at once. The
+  // ownership scan must still attribute every cell, or the replay falls back
+  // to raw triples and the caller's conflict resolution is silently dropped.
+  it('batch collection edits in one commit honor the conflict resolution', async function () {
+    this.timeout(60000)
+    const suffix = `batch-${Math.random().toString(36).slice(2, 8)}`
+    const local = dbName + '-' + suffix
+    await request(agent.post('/api/db/admin/' + local).send({ label: suffix }))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=schema&graph_type=schema`).send(schemaFor('List')))
+    const mugBase = {
+      '@type': 'Product',
+      name: 'mug',
+      title: 'Mug',
+      variants: [variant('M', 5)],
+    }
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=base`).send([baseDoc(), mugBase]))
+    await request(agent.post(`/api/branch/admin/${local}/local/branch/other`).send({
+      origin: `admin/${local}/local/branch/main`,
+    }))
+    const base = baseDoc()
+    await request(agent.put(`/api/document/admin/${local}/local/branch/other?author=a&message=other`).send([
+      { ...base, variants: [variant('B', 20), variant('R', 20), variant('G', 30)] },
+      { ...mugBase, variants: [variant('M', 5), variant('X', 7)] },
+    ]))
+    await request(agent.put(`/api/document/admin/${local}/local/branch/main?author=a&message=main`).send([
+      { ...base, title: 'Tee v2', variants: [variant('B', 20), variant('R', 20), variant('N', 40)] },
+      { ...mugBase, title: 'Mug v2', variants: [variant('M', 5), variant('Y', 9)] },
+    ]))
+    const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
+      rebase_from: `admin/${local}/local/branch/main`,
+      author: 'a',
+      conflict_resolution: 'theirs',
+    }))
+    expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
+    const tee = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
+    const mug = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/mug`))
+    expect(tee.body.title).to.equal('Tee')
+    expect(tee.body.variants.map(v => v.sku)).to.deep.equal(['B', 'R', 'G'])
+    expect(mug.body.title).to.equal('Mug')
+    expect(mug.body.variants.map(v => v.sku)).to.deep.equal(['M', 'X'])
+  })
+
   // A document can carry a List and a Set at once. When the replayed commit
   // touches List cells the whole document merges three-way, and an element
   // ours removed from the Set must stay removed even though theirs added

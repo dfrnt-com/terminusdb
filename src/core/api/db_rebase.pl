@@ -290,7 +290,7 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     Owned_Sorted == Cells,
     Owned_Length = Cells_Length,
     maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
-    findall(Root, (member(Root-Owned, Candidate_Owned), Owned \== []), Roots0),
+    findall(Root, (member(Root-Owned_Cells, Candidate_Owned), Owned_Cells \== []), Roots0),
     sort(Roots0, Roots),
     Roots \== [].
 
