@@ -112,7 +112,10 @@ apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, 
               },
     % apply the commit
     commit_id_uri(Their_Repo_Context, Their_Commit_Id, Their_Commit_Uri), % we are renaming, Commit_Uri -> Their_Commit_Uri
-    rebase_apply_commit(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, New_Commit_Id, New_Commit_Uri, Resolution_Reports),
+    (   Their_Commit_Ids = []
+    ->  Final = true
+    ;   Final = false),
+    rebase_apply_commit(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, New_Commit_Id, New_Commit_Uri, Resolution_Reports),
     (   Resolution_Reports = []
     ->  Report = Report0
     ;   put_dict('api:resolution_report', Report0, Resolution_Reports, Report)),
@@ -185,20 +188,21 @@ apply_commit_chain(Our_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Author, 
 
     apply_commit_chain(Our_Repo_Context3, Their_Repo_Context, New_Commit_Uri2, Author, Auth_Object, Resolution, Document_Plans, Their_Commit_Ids, Strategies, Final_Commit_Uri, Return_Context, Reports).
 
-% rebase_apply_commit(+Our_Repo_Context, +Their_Repo_Context, +Us_Commit_Uri, +Their_Commit_Id, +Their_Commit_Uri, +Author, +Resolution, +Document_Plans, -New_Commit_Id, -New_Commit_Uri, -Resolution_Reports) is det.
+% rebase_apply_commit(+Our_Repo_Context, +Their_Repo_Context, +Us_Commit_Uri, +Their_Commit_Id, +Their_Commit_Uri, +Author, +Resolution, +Document_Plans, +Final, -New_Commit_Id, -New_Commit_Uri, -Resolution_Reports) is det.
 %
 % Document commits merge each affected document three-way because raw triple
-% replay cannot distinguish a clean replay from a divergent write. Commits
-% without document changes or with schema changes replay as raw triple deltas;
-% schema migrations are already encoded against the schema they carry.
-rebase_apply_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
+% replay cannot distinguish a clean replay from a divergent write. Endpoint
+% plans also apply to indirectly affected documents on the final replayed
+% commit; earlier commits use them when they touch the planned document.
+rebase_apply_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_query_context(Us_Repo_Context, Their_Commit_Id, Their_Transaction, Their_Context),
     (   Document_Plans \== [],
         commit_instance_layer(Their_Repo_Context, Their_Commit_Uri, Their_Layer),
         \+ segment_writes_schema(Their_Repo_Context, [Their_Commit_Id]),
         mergeable_roots(Us_Repo_Context, Us_Commit_Uri, Their_Transaction, Their_Layer, Roots, Cell_Set),
-        roots_include_document_plan(Roots, Document_Plans)
-    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
+        (   Final == true
+        ;   roots_include_document_plan(Roots, Document_Plans))
+    ->  apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports)
     ;   apply_commit_on_commit(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, Author, New_Commit_Id, New_Commit_Uri),
         Resolution_Reports = []).
 
@@ -362,7 +366,7 @@ dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, [Object|Objects], Visited_In, 
     dfs_cells(Map, Cell_Set, Candidate_Set, Root, Object, Visited_In, Found_In, Visited1, Found1),
     dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, Objects, Visited1, Found1, Visited_Out, Found_Out).
 
-apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
+apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Final, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_id_to_metadata(Their_Repo_Context, Their_Commit_Id, _Their_Author, Message, _Their_Timestamp),
     Commit_Info = commit_info{author: Author, message: Message,
                               merge_source: _{operation: rebase,
@@ -375,10 +379,15 @@ apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Co
     commit_query_context(Us_Repo_Context, Us_Commit_Id, Head_Transaction, Head_Context),
     database_schema(Head_Transaction, Schema),
     database_prefixes(Head_Context, Prefixes),
-    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Roots, Action), Actions),
+    (   Final == true
+    ->  findall(Plan_Root, member(document_plan(Plan_Root, _, _), Document_Plans), Plan_Roots),
+        append(Roots, Plan_Roots, Action_Roots0),
+        sort(Action_Roots0, Action_Roots)
+    ;   Action_Roots = Roots),
+    findall(Action, merged_document_action(Base_Context, Their_Context, Head_Context, Schema, Prefixes, Resolution, Document_Plans, Action_Roots, Action), Actions),
     actions_resolution_reports(Actions, Resolution_Reports),
     apply_layer_change(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Uri, schema, Schema_Layer_Uri),
-    build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Roots, Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
+    build_merged_instance_layer(Us_Repo_Context, Us_Commit_Uri, Their_Layer, Action_Roots, Cell_Set, Head_Context, Actions, Instance_Layer_Uri),
     insert_child_commit_object(Us_Repo_Context, Us_Commit_Uri, Schema_Layer_Uri, Instance_Layer_Uri, Commit_Info, New_Commit_Id, New_Commit_Uri).
 
 % merged_document_action(+Base_Context, +Their_Context, +Head_Context, +Schema, +Prefixes, +Resolution, +Document_Plans, +Roots, -Action) is nondet.

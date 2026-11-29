@@ -463,4 +463,73 @@ describe('rebase-list-array-collections', function () {
     expect(dropped.status).to.equal(200)
     expect(dropped.body.price).to.equal(7)
   })
+
+  it('replays cascade-deleted linked collection owners', async function () {
+    this.timeout(60000)
+    const suffix = `shared-cascade-${Math.random().toString(36).slice(2, 8)}`
+    const local = dbName + '-' + suffix
+    const cascadeSchema = [
+      {
+        '@type': 'Class',
+        '@id': 'CascadePart',
+        '@shared': [],
+        '@key': { '@type': 'Lexical', '@fields': ['sku'] },
+        '@base': 'CascadePart/',
+        sku: 'xsd:string',
+        pieces: { '@type': 'List', '@class': 'xsd:string' },
+      },
+      {
+        '@type': 'Class',
+        '@id': 'Product',
+        '@key': { '@type': 'Lexical', '@fields': ['name'] },
+        '@base': 'Product/',
+        name: 'xsd:string',
+        title: 'xsd:string',
+        parts: { '@type': 'List', '@class': 'CascadePart' },
+      },
+    ]
+    const part = (sku, pieces) => ({ '@type': 'CascadePart', sku, pieces })
+    const baseProduct = {
+      '@type': 'Product',
+      name: 'tee',
+      title: 'Tee',
+      parts: ['CascadePart/P1', 'CascadePart/P2'],
+    }
+    await request(agent.post('/api/db/admin/' + local).send({ label: suffix }))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=schema&graph_type=schema`).send(cascadeSchema))
+    await request(agent.post(`/api/document/admin/${local}/local/branch/main?author=a&message=base`).send([
+      part('P1', ['a', 'b']),
+      part('P2', ['c']),
+      baseProduct,
+    ]))
+    await request(agent.post(`/api/branch/admin/${local}/local/branch/other`).send({
+      origin: `admin/${local}/local/branch/main`,
+    }))
+    const unlinked = await request(agent.put(`/api/document/admin/${local}/local/branch/other?author=a&message=unlink`).send({
+      ...baseProduct,
+      parts: ['CascadePart/P2'],
+    }))
+    expect(unlinked.status, `unlink status: ${JSON.stringify(unlinked.body)}`).to.equal(200)
+    const beforeRebase = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
+    expect(beforeRebase.body.parts).to.deep.equal(['CascadePart/P2'])
+    const beforeDeleted = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=CascadePart/P1&as_list=true`))
+    expect(beforeDeleted.body).to.deep.equal([])
+    await request(agent.put(`/api/document/admin/${local}/local/branch/main?author=a&message=title`).send({
+      ...baseProduct,
+      title: 'Tee v2',
+    }))
+    const rebase = await request(agent.post(`/api/rebase/admin/${local}/local/branch/other`).send({
+      rebase_from: `admin/${local}/local/branch/main`,
+      author: 'a',
+      conflict_resolution: 'merge',
+    }))
+    expect(rebase.status, `rebase status: ${JSON.stringify(rebase.body)}`).to.equal(200)
+    const doc = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=Product/tee`))
+    expect(doc.status).to.equal(200)
+    expect(doc.body.title).to.equal('Tee v2')
+    expect(doc.body.parts).to.deep.equal(['CascadePart/P2'])
+    const deleted = await request(agent.get(`/api/document/admin/${local}/local/branch/other?id=CascadePart/P1&as_list=true`))
+    expect(deleted.status).to.equal(200)
+    expect(deleted.body).to.deep.equal([])
+  })
 })
