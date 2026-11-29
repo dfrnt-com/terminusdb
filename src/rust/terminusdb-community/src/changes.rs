@@ -425,11 +425,10 @@ fn added_document_delta_rows(
 
 /// Return owned addition and removal triples for changed documents.
 /// Root triples are scalar fields or references whose object lifecycle is
-/// tracked separately. Content-addressed sys:JSON interior triples are
-/// immutable and may be copied; the merge caller must retain removals whose
-/// subject is still referenced by another target document. Other nested
-/// non-document nodes force a document merge fallback because their
-/// reference lifecycle is not provable here.
+/// tracked separately. Interior rows are candidates rather than copy proof:
+/// the merge caller must test target-side reachability before applying rows
+/// for mutable nodes. Content-addressed sys:JSON interior triples are
+/// immutable, but their removals still require the same target ownership test.
 fn changed_document_delta_rows(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
@@ -525,31 +524,15 @@ fn changed_document_delta_rows(
     }
 
     let mut grouped: HashMap<u64, Vec<(u64, u64, u64, u64)>> = HashMap::new();
-    let mut unsafe_docs: HashSet<u64> = HashSet::new();
     for (operation, triple) in &delta_triples {
         if let Some(doc_ids) = owners.get(&triple.subject) {
             for doc_id in doc_ids {
-                if triple.subject == *doc_id {
-                    grouped.entry(*doc_id).or_default().push((
-                        *operation,
-                        triple.subject,
-                        triple.predicate,
-                        triple.object,
-                    ));
-                } else if instance
-                    .id_subject(triple.subject)
-                    .map(|iri| is_content_addressed_json(&iri))
-                    .unwrap_or(false)
-                {
-                    grouped.entry(*doc_id).or_default().push((
-                        *operation,
-                        triple.subject,
-                        triple.predicate,
-                        triple.object,
-                    ));
-                } else {
-                    unsafe_docs.insert(*doc_id);
-                }
+                grouped.entry(*doc_id).or_default().push((
+                    *operation,
+                    triple.subject,
+                    triple.predicate,
+                    triple.object,
+                ));
             }
         }
     }
@@ -565,9 +548,6 @@ fn changed_document_delta_rows(
         .collect();
     let mut closure_rows: HashMap<u64, Vec<(u64, u64, u64, u64)>> = HashMap::new();
     for doc_id in &doc_ids {
-        if unsafe_docs.contains(doc_id) {
-            continue;
-        }
         let mut closure_roots = HashSet::new();
         if let Some(triples) = grouped.get(doc_id) {
             for (operation, _, _, object) in triples {
@@ -606,9 +586,6 @@ fn changed_document_delta_rows(
 
     let mut rows = Vec::new();
     for doc_id in doc_ids {
-        if unsafe_docs.contains(&doc_id) {
-            continue;
-        }
         if let Some(triples) = grouped.get(&doc_id) {
             for (operation, subject, predicate, object) in triples {
                 rows.push((doc_id, *operation, *subject, *predicate, *object));
@@ -770,15 +747,13 @@ predicates! {
         }
     }
 
-    /// Nondet predicate that streams root triples and immutable sys:JSON
-    /// interior triples for changed documents. Operation is 1 for addition
-    /// and 2 for removal. Addition rows include the visible closure of reused
+    /// Nondet predicate that streams root triples and owned interior triple
+    /// candidates for changed documents. Operation is 1 for addition and 2
+    /// for removal. Addition rows include the visible closure of reused
     /// content-addressed JSON so a target that dropped its last reference can
-    /// reconstruct the payload. Interior removal rows are conditional: when
-    /// the removal subject is still reachable from another target document,
-    /// the caller must keep that target triple and not apply the removal.
-    /// Documents whose delta reaches mutable nested
-    /// non-document nodes are omitted for document merge fallback.
+    /// reconstruct the payload. Interior rows are copy candidates: the caller
+    /// must test target-side reachability before applying mutable rows or
+    /// removals whose subject can still be reached from another document.
     ///
     /// Signature: changed_document_delta_triple(+Transaction,
     /// +DocumentIRIs, -DocumentIRI, -Operation, -SubjectId, -PredicateId,
@@ -1648,7 +1623,7 @@ mod detector_tests {
     }
 
     #[test]
-    fn mutable_nested_change_remains_document_merge_fallback() {
+    fn mutable_nested_change_emits_candidate_delta_rows() {
         let schema = detector_schema_layer();
         let base = detector_base_layer();
         let b = base.open_write().unwrap();
@@ -1660,7 +1635,14 @@ mod detector_tests {
 
         let rows =
             changed_document_delta_rows(&schema, &layer, vec![NORMAL_DOC.to_string()]).unwrap();
-        assert!(rows.is_empty());
+        let array_id = layer.subject_id(ARRAY_NODE).unwrap();
+        let json_x_id = layer.predicate_id(JSON_X).unwrap();
+        assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
+            *operation == DELTA_REMOVAL && *subject == array_id && *predicate == json_x_id
+        }));
+        assert!(rows.iter().any(|(_, operation, subject, predicate, _)| {
+            *operation == DELTA_ADDITION && *subject == array_id && *predicate == json_x_id
+        }));
     }
 
     #[test]
