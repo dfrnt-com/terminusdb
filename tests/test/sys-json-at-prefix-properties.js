@@ -707,6 +707,56 @@ describe('sys:JSON @id and @type as Data Properties', function () {
     })
   })
 
+  describe('@@ key round-trips', function () {
+    before(async function () {
+      await db.create(agent, { label: 'Test JSON @@ round-trip', schema: true })
+
+      await document.insert(agent, {
+        schema: {
+          '@id': 'JSONAtRoundTripTest',
+          '@type': 'Class',
+          '@key': { '@type': 'Random' },
+          name: 'xsd:string',
+          data: 'sys:JSON',
+        },
+      })
+    })
+
+    after(async function () {
+      await db.delete(agent)
+    })
+
+    it('preserves literal @@ keys through insert, get and replace', async function () {
+      const objectData = {
+        '@@root': 'root',
+        items: [
+          { '@@id': 'array-item', '@@type': 'ArrayItem', nested: [{ '@@context': 'deep' }] },
+          ['@@scalar', { '@@language': 'en' }],
+        ],
+      }
+      const arrayData = [
+        { '@@id': 'root-array-item' },
+        ['@@nested', { '@@type': 'RootArrayType' }],
+      ]
+
+      for (const [name, data] of [['object-root', objectData], ['array-root', arrayData]]) {
+        const inserted = await document.insert(agent, {
+          instance: { '@type': 'JSONAtRoundTripTest', name, data },
+          author: 'test_author',
+        })
+        const docId = inserted.body[0]
+
+        const retrieved = await document.get(agent, { query: { id: docId } })
+        expect(retrieved.body.data).to.deep.equal(data)
+
+        await document.replace(agent, { instance: retrieved.body, author: 'test_author' })
+
+        const replaced = await document.get(agent, { query: { id: docId } })
+        expect(replaced.body.data).to.deep.equal(data)
+      }
+    })
+  })
+
   describe('WOQL Integration', function () {
     before(async function () {
       await db.create(agent, { label: 'Test WOQL @prefix Properties', schema: true })

@@ -424,4 +424,58 @@ describe('valuehash-subdocuments', function () {
       expect(await triplesContaining(agent, childFragment)).to.have.lengthOf(0)
     })
   })
+
+  describe('valuehash canonical containers', function () {
+    it('canonicalizes set members but preserves list and array order', async function () {
+      await createSchema([
+        {
+          '@type': 'Class',
+          '@id': 'VHContainers',
+          '@key': { '@type': 'ValueHash' },
+          set_tags: { '@type': 'Set', '@class': 'xsd:string' },
+          set_decimals: { '@type': 'Set', '@class': 'xsd:decimal' },
+          list_tags: { '@type': 'List', '@class': 'xsd:string' },
+          array_tags: { '@type': 'Array', '@dimensions': 1, '@class': 'xsd:string' },
+        },
+      ])
+
+      await document.insert(agent, { instance: { '@type': 'VHContainers', set_tags: ['b', 'a'], set_decimals: [2, 1] } })
+      await document.insert(agent, { instance: { '@type': 'VHContainers', set_tags: ['a', 'b'], set_decimals: [1, 2] } })
+      let result = await document.get(agent, { query: { type: 'VHContainers', as_list: true } })
+      expect(result.body).to.have.lengthOf(1)
+      expect(result.body[0].set_tags).to.deep.equal(['a', 'b'])
+
+      await document.insert(agent, { instance: { '@type': 'VHContainers', list_tags: ['a', 'b'] } })
+      await document.insert(agent, { instance: { '@type': 'VHContainers', list_tags: ['b', 'a'] } })
+      result = await document.get(agent, { query: { type: 'VHContainers', as_list: true } })
+      expect(result.body).to.have.lengthOf(3)
+
+      await document.insert(agent, { instance: { '@type': 'VHContainers', array_tags: ['a', 'b'] } })
+      await document.insert(agent, { instance: { '@type': 'VHContainers', array_tags: ['b', 'a'] } })
+      result = await document.get(agent, { query: { type: 'VHContainers', as_list: true } })
+      expect(result.body).to.have.lengthOf(5)
+    })
+
+    it('canonicalizes sys:JSON key order inside nested array objects', async function () {
+      await createSchema([
+        { '@type': 'Class', '@id': 'VHJson', '@key': { '@type': 'ValueHash' }, data: 'sys:JSON' },
+      ])
+
+      await document.insert(agent, {
+        instance: {
+          '@type': 'VHJson',
+          data: { b: { z: 1, a: 2 }, list: [{ y: 2, x: 1 }, { y: 4, x: 3 }] },
+        },
+      })
+      await document.insert(agent, {
+        instance: {
+          '@type': 'VHJson',
+          data: { list: [{ x: 1, y: 2 }, { x: 3, y: 4 }], b: { a: 2, z: 1 } },
+        },
+      })
+
+      const result = await document.get(agent, { query: { type: 'VHJson', as_list: true } })
+      expect(result.body).to.have.lengthOf(1)
+    })
+  })
 })

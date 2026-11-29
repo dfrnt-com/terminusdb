@@ -13613,6 +13613,17 @@ test(document_valuehash_set_canonical,
 
     Id_A = Id_B.
 
+test(valuehash_set_members_distinguish_numeric_datatypes, []) :-
+    Integer_Member = json{'@type':'http://www.w3.org/2001/XMLSchema#integer','@value':1},
+    Decimal_Member = json{'@type':'http://www.w3.org/2001/XMLSchema#decimal','@value':1.0},
+    Set = json{'@container':'@set','@value':[Decimal_Member,Integer_Member]},
+
+    findall(Value, get_value(Set, json{}, Value), Values),
+
+    assertion(length(Values, 2)),
+    assertion(memberchk(1^^'http://www.w3.org/2001/XMLSchema#integer', Values)),
+    assertion(memberchk(1.0^^'http://www.w3.org/2001/XMLSchema#decimal', Values)).
+
 test(document_uuid_v7,
      [setup((setup_temp_store(State),
              create_db_with_empty_schema("admin","foo"),
