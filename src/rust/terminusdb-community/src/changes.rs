@@ -341,8 +341,135 @@ fn added_document_delta_rows(
     Ok(rows)
 }
 
+/// Return root-owned addition and removal triples for changed documents.
+/// A document is omitted when its delta reaches non-document nodes, since
+/// those nodes can be shared with target-side documents and need document
+/// merge logic. Root triples are safe to copy: they are scalar fields or
+/// references whose object lifecycle is tracked as a separate document.
+fn changed_document_root_delta_rows(
+    schema: &SyncStoreLayer,
+    instance: &SyncStoreLayer,
+    doc_iris: Vec<String>,
+) -> io::Result<Vec<(u64, u64, u64, u64, u64)>> {
+    let (document_type_ids, rdf_type_id, json_document_id) =
+        document_type_context(schema, instance);
+    let rdf_type_id = match rdf_type_id {
+        Some(id) => id,
+        None => return Ok(Vec::new()),
+    };
+
+    let delta_triples: Vec<(u64, _)> = instance
+        .triple_additions()?
+        .map(|triple| (1, triple))
+        .chain(instance.triple_removals()?.map(|triple| (2, triple)))
+        .collect();
+    let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut delta_types: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for (_, triple) in &delta_triples {
+        if let Some(true) = instance.id_object_is_node(triple.object) {
+            edges.entry(triple.subject).or_default().push(triple.object);
+        }
+        if triple.predicate == rdf_type_id {
+            delta_types
+                .entry(triple.subject)
+                .or_default()
+                .insert(triple.object);
+        }
+    }
+
+    let is_boundary_document = |node: u64| {
+        let visible_document = instance
+            .single_triple_sp(node, rdf_type_id)
+            .map(|type_triple| {
+                is_document_type(
+                    type_triple.object,
+                    json_document_id,
+                    &document_type_ids,
+                )
+            })
+            .unwrap_or(false);
+        visible_document
+            || delta_types
+                .get(&node)
+                .map(|types| {
+                    types.iter().any(|type_id| {
+                        is_document_type(*type_id, json_document_id, &document_type_ids)
+                    })
+                })
+                .unwrap_or(false)
+    };
+
+    let mut owners: HashMap<u64, u64> = HashMap::new();
+    for doc_iri in doc_iris {
+        let doc_id = match instance.subject_id(&doc_iri) {
+            Some(id) => id,
+            None => continue,
+        };
+
+        let mut visited: HashSet<u64> = HashSet::new();
+        let mut visit_next = vec![doc_id];
+        while let Some(id) = visit_next.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            owners.entry(id).or_insert(doc_id);
+
+            if let Some(objects) = edges.get(&id) {
+                for object in objects {
+                    if !is_boundary_document(*object) {
+                        visit_next.push(*object);
+                    }
+                }
+            }
+        }
+    }
+
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut grouped: HashMap<u64, Vec<(u64, u64, u64, u64)>> = HashMap::new();
+    let mut unsafe_docs: HashSet<u64> = HashSet::new();
+    for (operation, triple) in &delta_triples {
+        if let Some(doc_id) = owners.get(&triple.subject) {
+            if triple.subject == *doc_id {
+                grouped.entry(*doc_id).or_default().push((
+                    *operation,
+                    triple.subject,
+                    triple.predicate,
+                    triple.object,
+                ));
+            } else {
+                unsafe_docs.insert(*doc_id);
+            }
+        }
+    }
+
+    let mut doc_ids: Vec<u64> = grouped.keys().copied().collect();
+    doc_ids.sort_by_key(|id| instance.id_subject(*id).unwrap_or_default());
+
+    let mut rows = Vec::new();
+    for doc_id in doc_ids {
+        if unsafe_docs.contains(&doc_id) {
+            continue;
+        }
+        if let Some(triples) = grouped.get(&doc_id) {
+            for (operation, subject, predicate, object) in triples {
+                rows.push((doc_id, *operation, *subject, *predicate, *object));
+            }
+        }
+    }
+    rows.shrink_to_fit();
+    Ok(rows)
+}
+
 struct DeltaRowsState {
     rows: Vec<(u64, u64, u64, u64)>,
+    layer: SyncStoreLayer,
+}
+
+struct RootDeltaRowsState {
+    rows: Vec<(u64, u64, u64, u64, u64)>,
     layer: SyncStoreLayer,
 }
 
@@ -473,6 +600,52 @@ predicates! {
             if let Some((doc_id, subject, predicate, object)) = rows.pop() {
                 let doc_iri = layer.id_subject(doc_id).expect("id was not in dictionary");
                 doc_term.unify(doc_iri)?;
+                subject_id_term.unify(subject)?;
+                predicate_id_term.unify(predicate)?;
+                object_id_term.unify(object)?;
+
+                Ok(!rows.is_empty())
+            } else {
+                Err(PrologError::Failure)
+            }
+        }
+    }
+
+    /// Nondet predicate that streams root-owned addition and removal triples
+    /// for changed documents. Operation is 1 for addition and 2 for removal.
+    /// Documents whose delta reaches non-document nodes are omitted so the
+    /// caller can use document merge logic for those sharing-sensitive cases.
+    ///
+    /// Signature: changed_document_root_delta_triple(+Transaction,
+    /// +DocumentIRIs, -DocumentIRI, -Operation, -SubjectId, -PredicateId,
+    /// -ObjectId)
+    #[module("$changes")]
+    nondet fn changed_document_root_delta_triple<RootDeltaRowsState>(context, transaction_term, doc_iris_term, doc_term, operation_term, subject_id_term, predicate_id_term, object_id_term) {
+        setup => {
+            let schema_layer = transaction_schema_layer(context, transaction_term)?;
+            let instance_layer = transaction_instance_layer(context, transaction_term)?;
+            match (schema_layer, instance_layer) {
+                (Some(schema_layer), Some(instance_layer)) => {
+                    let doc_iris: Vec<String> = context
+                        .term_list_iter(doc_iris_term)
+                        .map(|t| t.get_ex::<PrologText>().map(|t| t.into_inner()))
+                        .collect::<Result<_, _>>()?;
+                    let rows = context.try_or_die(changed_document_root_delta_rows(&schema_layer, &instance_layer, doc_iris))?;
+                    if rows.is_empty() {
+                        Err(PrologError::Failure)
+                    } else {
+                        Ok(Some(RootDeltaRowsState { rows, layer: instance_layer }))
+                    }
+                },
+                _ => Err(PrologError::Failure)
+            }
+        },
+        call(state) => {
+            let RootDeltaRowsState{rows, layer} = state;
+            if let Some((doc_id, operation, subject, predicate, object)) = rows.pop() {
+                let doc_iri = layer.id_subject(doc_id).expect("id was not in dictionary");
+                doc_term.unify(doc_iri)?;
+                operation_term.unify(operation)?;
                 subject_id_term.unify(subject)?;
                 predicate_id_term.unify(predicate)?;
                 object_id_term.unify(object)?;
@@ -743,6 +916,7 @@ pub fn register() {
     register_changed_document_id();
     register_changed_document_id_filtered();
     register_added_document_delta_triple();
+    register_changed_document_root_delta_triple();
     register_collect_changed_documents();
     register_collect_changed_documents_filtered();
     register_collect_changed_embedding_types();
