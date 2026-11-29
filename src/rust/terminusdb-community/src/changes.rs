@@ -267,8 +267,8 @@ pub fn changed_document_ids(
 fn added_document_delta_rows(
     schema: &SyncStoreLayer,
     instance: &SyncStoreLayer,
+    doc_iris: Vec<String>,
 ) -> io::Result<Vec<(u64, u64, u64, u64)>> {
-    let changes = changed_document_ids(schema, instance)?;
     let (document_type_ids, rdf_type_id, json_document_id) =
         document_type_context(schema, instance);
     let rdf_type_id = match rdf_type_id {
@@ -277,18 +277,19 @@ fn added_document_delta_rows(
     };
 
     let mut owners: HashMap<u64, u64> = HashMap::new();
-    for (doc_id, change_type) in &changes {
-        if !matches!(*change_type, ChangeType::Added(_)) {
-            continue;
-        }
+    for doc_iri in doc_iris {
+        let doc_id = match instance.subject_id(&doc_iri) {
+            Some(id) => id,
+            None => continue,
+        };
 
         let mut visited: HashSet<u64> = HashSet::new();
-        let mut visit_next = vec![*doc_id];
+        let mut visit_next = vec![doc_id];
         while let Some(id) = visit_next.pop() {
             if !visited.insert(id) {
                 continue;
             }
-            owners.entry(id).or_insert(*doc_id);
+            owners.entry(id).or_insert(doc_id);
 
             for triple in instance.triples_s(id) {
                 if let Some(true) = instance.id_object_is_node(triple.object) {
@@ -444,16 +445,20 @@ predicates! {
     /// numeric layer-local ids so Prolog can translate them once against the
     /// source layer before inserting them into the target layer.
     ///
-    /// Signature: added_document_delta_triple(+Transaction, -DocumentIRI,
-    /// -SubjectId, -PredicateId, -ObjectId)
+    /// Signature: added_document_delta_triple(+Transaction, +DocumentIRIs,
+    /// -DocumentIRI, -SubjectId, -PredicateId, -ObjectId)
     #[module("$changes")]
-    nondet fn added_document_delta_triple<DeltaRowsState>(context, transaction_term, doc_term, subject_id_term, predicate_id_term, object_id_term) {
+    nondet fn added_document_delta_triple<DeltaRowsState>(context, transaction_term, doc_iris_term, doc_term, subject_id_term, predicate_id_term, object_id_term) {
         setup => {
             let schema_layer = transaction_schema_layer(context, transaction_term)?;
             let instance_layer = transaction_instance_layer(context, transaction_term)?;
             match (schema_layer, instance_layer) {
                 (Some(schema_layer), Some(instance_layer)) => {
-                    let rows = context.try_or_die(added_document_delta_rows(&schema_layer, &instance_layer))?;
+                    let doc_iris: Vec<String> = context
+                        .term_list_iter(doc_iris_term)
+                        .map(|t| t.get_ex::<PrologText>().map(|t| t.into_inner()))
+                        .collect::<Result<_, _>>()?;
+                    let rows = context.try_or_die(added_document_delta_rows(&schema_layer, &instance_layer, doc_iris))?;
                     if rows.is_empty() {
                         Err(PrologError::Failure)
                     } else {
