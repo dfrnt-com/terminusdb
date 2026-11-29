@@ -266,73 +266,54 @@ affected_roots(Edges, Schema, Layer, Roots, Cell_Set) :-
     sort(Cells0, Cells),
     Cells \== [],
     outgoing_map(Edges, Out_Map),
+    type_delta_map(Edges, Type_Map),
     findall(Node, member(Node-_-_, Edges), Nodes0),
     sort(Nodes0, Nodes),
     findall(Candidate, (member(Candidate, Nodes),
-                        node_types_delta_or_layer(Edges, Layer, Candidate, Types),
+                        node_types_delta_or_layer(Type_Map, Layer, Candidate, Types),
                         member(Type, Types),
                         is_schema_simple_class(Schema, Type),
                         \+ schema_is_subdocument(Schema, Type)),
             Candidates0),
     sort(Candidates0, Candidates),
     cell_set(Cells, Cell_Set),
-    maplist(owned_cells(Out_Map, Cell_Set), Candidates, Owned_Lists),
+    cell_set(Candidates, Candidate_Set),
+    maplist(owned_cells(Out_Map, Cell_Set, Candidate_Set), Candidates, Owned_Lists),
     append(Owned_Lists, Owned),
     sort(Owned, Owned_Sorted),
-    Owned_Sorted == Cells,
-    maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
-    maplist(candidate_reachable(Out_Map), Candidates, Reachable),
-    findall(Cell-Owner,
-            (   member(Cell, Cells),
-                nearest_cell_owner(Reachable, Candidate_Owned, Cell, Owner)),
-            Ownership),
-    length(Ownership, Cells_Length),
+    length(Owned, Owned_Length),
     length(Cells, Cells_Length),
-    findall(Owner, member(_-Owner, Ownership), Roots0),
+    Owned_Sorted == Cells,
+    Owned_Length = Cells_Length,
+    maplist(candidate_owned, Candidates, Owned_Lists, Candidate_Owned),
+    findall(Root, (member(Root-Owned, Candidate_Owned), Owned \== []), Roots0),
     sort(Roots0, Roots),
     Roots \== [].
 
+type_delta_map(Edges, Map) :-
+    foldl(type_delta_step, Edges, _{}, Map).
+
+type_delta_step(Node-Predicate-Type, Map_In, Map_Out) :-
+    rdf_type_uri(Predicate),
+    !,
+    (   get_dict(Node, Map_In, Old)
+    ->  put_dict(Node, Map_In, [Type|Old], Map_Out)
+    ;   put_dict(Node, Map_In, [Type], Map_Out)).
+type_delta_step(_, Map, Map).
+
 % Deleted documents carry their type only in the removed delta edge.
-node_types_delta_or_layer(Edges, Layer, Node, Types) :-
+node_types_delta_or_layer(Type_Map, Layer, Node, Types) :-
     rdf_type_uri(Type_Predicate),
     findall(Type,
             xrdf([read_write_obj{read: Layer}], Node, Type_Predicate, Type),
             Layer_Types),
-    (   Layer_Types \== []
-    ->  Types = Layer_Types
-    ;   findall(Type, member(Node-Type_Predicate-Type, Edges), Types)).
+    (   get_dict(Node, Type_Map, Delta_Types)
+    ->  true
+    ;   Delta_Types = []),
+    append(Layer_Types, Delta_Types, Types0),
+    sort(Types0, Types).
 
 candidate_owned(Candidate, Owned, Candidate-Owned).
-
-% The delta contains the severed referrer edge and the owned document edge,
-% so outer referrers can reach cells owned by an inner document. Assign each
-% cell to the innermost candidate; unrelated shared ownership stays ambiguous.
-nearest_cell_owner(Reachable, Candidate_Owned, Cell, Owner) :-
-    findall(Root,
-            (   member(Root-Owned, Candidate_Owned),
-                memberchk(Cell, Owned)),
-            Owners),
-    findall(Inner,
-            (   member(Inner, Owners),
-                \+ (   member(Outer, Owners),
-                       Outer \== Inner,
-                       memberchk(Inner-Outer_Reached, Reachable),
-                       get_dict(Outer, Outer_Reached, _))),
-            [Owner]).
-
-candidate_reachable(Out_Map, Candidate, Candidate-Reached) :-
-    reachable_nodes(Out_Map, [Candidate], _{}, Reached).
-
-reachable_nodes(_, [], Reached, Reached).
-reachable_nodes(Out_Map, [Node|Rest], Seen, Reached) :-
-    (   atom(Node),
-        \+ get_dict(Node, Seen, _)
-    ->  put_dict(Node, Seen, true, Seen1),
-        (   get_dict(Node, Out_Map, Objects)
-        ->  append(Rest, Objects, Next)
-        ;   Next = Rest),
-        reachable_nodes(Out_Map, Next, Seen1, Reached)
-    ;   reachable_nodes(Out_Map, Rest, Seen, Reached)).
 
 outgoing_map(Edges, Map) :-
     foldl(outgoing_step, Edges, _{}, Map).
@@ -350,30 +331,36 @@ cell_set_step(Cell, Set_In, Set_Out) :-
     ->  Set_Out = Set_In
     ;   put_dict(Cell, Set_In, true, Set_Out)).
 
-owned_cells(Out_Map, Cell_Set, Start, Owned) :-
-    dfs_cells(Out_Map, Cell_Set, Start, _{}, [], _Visited, Owned).
+owned_cells(Out_Map, Cell_Set, Candidate_Set, Start, Owned) :-
+    dfs_cells(Out_Map, Cell_Set, Candidate_Set, Start, Start, _{}, [], _Visited, Owned).
 
 % Literal objects are leaves: they are compounds, not dict keys.
-dfs_cells(_, _, Node, Visited, Found, Visited, Found) :-
+dfs_cells(_, _, _, _, Node, Visited, Found, Visited, Found) :-
     \+ atom(Node),
     !.
-dfs_cells(Map, Cell_Set, Node, Visited_In, Found_In, Visited_Out, Found_Out) :-
+dfs_cells(Map, Cell_Set, Candidate_Set, Root, Node, Visited_In, Found_In, Visited_Out, Found_Out) :-
     (   get_dict(Node, Visited_In, _)
     ->  Visited_Out = Visited_In,
         Found_Out = Found_In
     ;   put_dict(Node, Visited_In, true, Visited1),
-        (   get_dict(Node, Cell_Set, _)
-        ->  Found1 = [Node|Found_In]
-        ;   Found1 = Found_In),
-        (   get_dict(Node, Map, Objects)
-        ->  dfs_cells_all(Map, Cell_Set, Objects, Visited1, Found1, Visited_Out, Found_Out)
-        ;   Visited_Out = Visited1,
-            Found_Out = Found1)).
+        % A linked document owns its embedded collections; referrers stop at
+        % that document boundary instead of claiming its cells.
+        (   Node \== Root,
+            get_dict(Node, Candidate_Set, _)
+        ->  Visited_Out = Visited1,
+            Found_Out = Found_In
+        ;   (   get_dict(Node, Cell_Set, _)
+            ->  Found1 = [Node|Found_In]
+            ;   Found1 = Found_In),
+            (   get_dict(Node, Map, Objects)
+            ->  dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, Objects, Visited1, Found1, Visited_Out, Found_Out)
+            ;   Visited_Out = Visited1,
+                Found_Out = Found1))).
 
-dfs_cells_all(_, _, [], Visited, Found, Visited, Found).
-dfs_cells_all(Map, Cell_Set, [Object|Objects], Visited_In, Found_In, Visited_Out, Found_Out) :-
-    dfs_cells(Map, Cell_Set, Object, Visited_In, Found_In, Visited1, Found1),
-    dfs_cells_all(Map, Cell_Set, Objects, Visited1, Found1, Visited_Out, Found_Out).
+dfs_cells_all(_, _, _, _, [], Visited, Found, Visited, Found).
+dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, [Object|Objects], Visited_In, Found_In, Visited_Out, Found_Out) :-
+    dfs_cells(Map, Cell_Set, Candidate_Set, Root, Object, Visited_In, Found_In, Visited1, Found1),
+    dfs_cells_all(Map, Cell_Set, Candidate_Set, Root, Objects, Visited1, Found1, Visited_Out, Found_Out).
 
 apply_commit_merged(Us_Repo_Context, Their_Repo_Context, Us_Commit_Uri, Their_Commit_Id, Their_Commit_Uri, Author, Resolution, Document_Plans, Their_Context, Their_Layer, Roots, Cell_Set, New_Commit_Id, New_Commit_Uri, Resolution_Reports) :-
     commit_id_to_metadata(Their_Repo_Context, Their_Commit_Id, _Their_Author, Message, _Their_Timestamp),
