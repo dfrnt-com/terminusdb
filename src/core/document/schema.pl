@@ -55,6 +55,7 @@
               is_shared/2,
               schema_is_shared/2,
               schema_class_predicate_conjunctive_type/4,
+              schema_class_predicate_type/4,
               schema_class_super/3,
               schema_supermap/4,
               schema_subclass_of/3,
