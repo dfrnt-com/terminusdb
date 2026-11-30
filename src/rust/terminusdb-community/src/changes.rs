@@ -296,13 +296,6 @@ fn added_document_delta_rows(
         None => return Ok(Vec::new()),
     };
 
-    let additions: Vec<_> = instance.triple_additions()?.collect();
-    let added_type_subjects: HashSet<u64> = additions
-        .iter()
-        .filter(|triple| triple.predicate == rdf_type_id)
-        .map(|triple| triple.subject)
-        .collect();
-
     let rdf_nil_id = instance.subject_id(RDF_NIL);
     let mut owners: HashMap<u64, u64> = HashMap::new();
     let mut json_owners: HashMap<u64, HashSet<u64>> = HashMap::new();
@@ -353,8 +346,14 @@ fn added_document_delta_rows(
                             .unwrap_or(false);
                         if object_is_json {
                             json_owners.entry(triple.object).or_default().insert(doc_id);
-                        } else if !added_type_subjects.contains(&triple.object) {
-                            incomplete_docs.insert(doc_id);
+                        } else {
+                            let object_was_added = instance
+                                .triple_additions_sp(triple.object, rdf_type_id)?
+                                .next()
+                                .is_some();
+                            if !object_was_added {
+                                incomplete_docs.insert(doc_id);
+                            }
                         }
                         visit_next.push(triple.object);
                     }
@@ -379,11 +378,9 @@ fn added_document_delta_rows(
     }
 
     let mut grouped: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
-    for triple in &additions {
-        if let Some(doc_id) = canonical_json_owners
-            .get(&triple.subject)
-            .or_else(|| owners.get(&triple.subject))
-        {
+    for (node, owned_doc_id) in &owners {
+        let doc_id = canonical_json_owners.get(node).unwrap_or(owned_doc_id);
+        for triple in instance.triple_additions_s(*node)? {
             grouped.entry(*doc_id).or_default().push((
                 triple.subject,
                 triple.predicate,
