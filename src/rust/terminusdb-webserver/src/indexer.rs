@@ -415,6 +415,34 @@ struct BranchTask {
     /// forcing a fresh /last-indexed query. Set by notify() when a
     /// re-index is requested while indexing is ongoing.
     reset_chain: std::sync::atomic::AtomicBool,
+    /// Consecutive failures for this branch's indexing job.
+    consecutive_failures: AtomicU64,
+    /// True after the second consecutive failure; only a new notify resumes it.
+    paused: std::sync::atomic::AtomicBool,
+}
+
+impl BranchTask {
+    fn replacement_for_retry(&self) -> Arc<Self> {
+        Arc::new(Self {
+            progress: self.progress.clone(),
+            notify_count: AtomicU64::new(self.notify_count.load(Ordering::SeqCst)),
+            next_commit: StdMutex::new(None),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            store_clustering: std::sync::atomic::AtomicBool::new(
+                self.store_clustering.load(Ordering::SeqCst),
+            ),
+            reset_chain: std::sync::atomic::AtomicBool::new(
+                self.reset_chain.load(Ordering::SeqCst),
+            ),
+            consecutive_failures: AtomicU64::new(self.consecutive_failures.load(Ordering::SeqCst)),
+            paused: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn reset_failures(&self) {
+        self.consecutive_failures.store(0, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The global indexer registry.
@@ -644,24 +672,43 @@ impl IndexerRegistry {
                 // was updated to add store_indices).
                 task.progress.set_no_embedding(false);
             }
-            // A task at rest — Completed or dead from an earlier Error —
-            // is re-enqueued for scheduling so the new commits get
-            // processed. Without the Error arm a failed task would stay
-            // dead no matter how many notifies arrive.
-            let at_rest = matches!(
-                *task.progress.status.lock().unwrap(),
-                IndexStatus::Completed | IndexStatus::Error(_)
-            );
-            if at_rest {
+            // A paused task resumes on the next indexing trigger. A task at
+            // rest — Completed or waiting for its scheduled retry — is
+            // re-enqueued so the new commits get processed. Without the
+            // Error arm a failed task would stay dead no matter how many
+            // notifies arrive.
+            if task.paused.swap(false, Ordering::SeqCst) {
+                task.consecutive_failures.store(0, Ordering::SeqCst);
                 task.progress.set_status_indexing();
                 *task.next_commit.lock().unwrap() = None;
                 drop(tasks);
                 self.enqueue_for_scheduling(&key);
-            } else {
-                // Task is still Indexing — set reset_chain so the next
-                // on_task_complete(NextCommit) will ignore the stale
-                // X-Next-Commit header and query /last-indexed fresh.
-                task.reset_chain.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let status = task.progress.status.lock().unwrap().clone();
+            match status {
+                IndexStatus::Completed => {
+                    task.reset_failures();
+                    task.progress.set_status_indexing();
+                    *task.next_commit.lock().unwrap() = None;
+                    drop(tasks);
+                    self.enqueue_for_scheduling(&key);
+                }
+                IndexStatus::Error(_) => {
+                    // The retry is already queued. Re-arm the status for the
+                    // new commits, but keep the failure count so the second
+                    // consecutive failure can pause the branch.
+                    task.progress.set_status_indexing();
+                    *task.next_commit.lock().unwrap() = None;
+                    drop(tasks);
+                    self.enqueue_for_scheduling(&key);
+                }
+                IndexStatus::Indexing => {
+                    // Task is still Indexing — set reset_chain so the next
+                    // on_task_complete(NextCommit) will ignore the stale
+                    // X-Next-Commit header and query /last-indexed fresh.
+                    task.reset_chain.store(true, Ordering::SeqCst);
+                }
             }
             return Ok(());
         }
@@ -677,6 +724,8 @@ impl IndexerRegistry {
             cancel: cancel.clone(),
             store_clustering: std::sync::atomic::AtomicBool::new(store_clustering),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         tasks.insert(key.clone(), task);
         drop(tasks);
@@ -804,6 +853,8 @@ impl IndexerRegistry {
                         cancel: tokio_util::sync::CancellationToken::new(),
                         store_clustering: std::sync::atomic::AtomicBool::new(store_clustering),
                         reset_chain: std::sync::atomic::AtomicBool::new(false),
+                        consecutive_failures: AtomicU64::new(0),
+                        paused: std::sync::atomic::AtomicBool::new(false),
                     });
                     registry.tasks.lock().unwrap().insert(key.clone(), task);
                     registry.enqueue_for_scheduling(&key);
@@ -879,6 +930,45 @@ impl IndexerRegistry {
             }
         }
         Ok(true)
+    }
+
+    /// Record one failed attempt for a branch job. The job goes back to the
+    /// round-robin queue; when it fails twice in a row and no other branch is
+    /// queued, it pauses until the next notify so a broken commit cannot loop.
+    fn record_indexing_error(&self, key: &BranchKey, task: &Arc<BranchTask>, cause: String) {
+        let failures = task.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        let other_work_queued = self
+            .pending_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|queued| queued != key);
+        if failures >= 2 && !other_work_queued {
+            task.paused.store(true, Ordering::SeqCst);
+            task.progress.set_error(format!(
+                "Error found while indexing, pausing indexing, cause: {}",
+                cause
+            ));
+            self.pending_queue
+                .lock()
+                .unwrap()
+                .retain(|queued| queued != key);
+            crate::log::log_error(format!(
+                "[indexer] pausing {} {} after {} consecutive failures: {}",
+                key.path, key.branch, failures, cause
+            ));
+            self.try_spawn_next();
+        } else {
+            task.progress.set_error(format!(
+                "Error found while indexing, retrying. Cause: {}",
+                cause
+            ));
+            crate::log::log_info(format!(
+                "[indexer] retrying {} {} after failure: {}",
+                key.path, key.branch, cause
+            ));
+            self.enqueue_for_scheduling(key);
+        }
     }
 
     /// Add a branch to the pending queue if not already queued.
@@ -1067,8 +1157,15 @@ impl IndexerRegistry {
             return;
         }
 
-        // Clear current branch.
-        *self.current_branch.lock().unwrap() = None;
+        // Free the scheduler slot when it names this task. A completion can
+        // arrive after the slot was reused, and clearing another branch's
+        // slot would let two commit tasks overlap.
+        {
+            let mut current = self.current_branch.lock().unwrap();
+            if current.as_ref() == Some(key) {
+                *current = None;
+            }
+        }
 
         match result {
             TaskResult::NextCommit(next) => {
@@ -1079,6 +1176,7 @@ impl IndexerRegistry {
                 let tasks = self.tasks.lock().unwrap();
                 if let Some(task) = tasks.get(key) {
                     task.progress.clear_retry_timer();
+                    task.reset_failures();
                     // If reset_chain was requested (re-index while indexing),
                     // ignore the X-Next-Commit header and force a fresh
                     // /last-indexed query by setting next_commit = None.
@@ -1109,6 +1207,7 @@ impl IndexerRegistry {
                 let tasks = self.tasks.lock().unwrap();
                 if let Some(task) = tasks.get(key) {
                     task.progress.clear_retry_timer();
+                    task.reset_failures();
                     task.progress.increment_completed();
                     let completed = task.progress.completed.load(Ordering::SeqCst);
                     task.progress.total.store(completed, Ordering::SeqCst);
@@ -1145,13 +1244,14 @@ impl IndexerRegistry {
                     "[indexer] task error for {} {}: {}",
                     key.path, key.branch, msg
                 ));
-                let tasks = self.tasks.lock().unwrap();
-                if let Some(task) = tasks.get(key) {
-                    task.progress.set_error(msg);
+                let task = {
+                    let tasks = self.tasks.lock().unwrap();
+                    tasks.get(key).cloned()
+                };
+                match task {
+                    Some(task) => self.record_indexing_error(key, &task, msg),
+                    None => self.try_spawn_next(),
                 }
-                drop(tasks);
-                self.remove_task(key);
-                self.try_spawn_next();
             }
             TaskResult::Retry => {
                 // Maximum total retry duration before giving up (5 minutes).
@@ -1170,14 +1270,16 @@ impl IndexerRegistry {
                                 elapsed.as_secs(), MAX_RETRY_DURATION.as_secs()
                             );
                             crate::log::log_error(format!("[indexer] {}", msg));
-                            let tasks = self.tasks.lock().unwrap();
-                            if let Some(task) = tasks.get(key) {
-                                task.progress.set_error(msg);
+                            let task = {
+                                let tasks = self.tasks.lock().unwrap();
+                                tasks.get(key).cloned()
+                            };
+                            if let Some(task) = task {
                                 task.progress.clear_retry_timer();
+                                self.record_indexing_error(key, &task, msg);
+                            } else {
+                                self.try_spawn_next();
                             }
-                            drop(tasks);
-                            self.remove_task(key);
-                            self.try_spawn_next();
                             return;
                         }
                     } else {
@@ -1358,7 +1460,11 @@ impl IndexerRegistry {
                         total
                     );
                     eprintln!("{}", msg);
-                    stalled.push((key.clone(), msg));
+                    let cause = format!(
+                        "dead man's switch: commit {} no batch progress for {:?} (deadline {:?})",
+                        commit, age, deadline
+                    );
+                    stalled.push((key.clone(), cause));
                 }
             }
 
@@ -1384,18 +1490,11 @@ impl IndexerRegistry {
             std::backtrace::Backtrace::force_capture()
         );
 
-        for (key, msg) in stalled {
-            {
+        for (key, cause) in stalled {
+            let old_task = {
                 let mut tasks = self.tasks.lock().unwrap();
-                if let Some(task) = tasks.remove(&key) {
-                    // Ask the task to exit at its next cancellation point.
-                    // A task wedged in a non-cancellable await leaves its
-                    // spawned tokio task behind, but eviction means it can
-                    // no longer block the scheduler or poison a replacement.
-                    task.cancel.cancel();
-                    task.progress.set_error(msg);
-                }
-            }
+                tasks.remove(&key)
+            };
             // Free the scheduler slot when the stalled task held it — the
             // one-at-a-time pipeline stays jammed otherwise.
             {
@@ -1404,7 +1503,22 @@ impl IndexerRegistry {
                     *current = None;
                 }
             }
-            self.try_spawn_next();
+            match old_task {
+                Some(old_task) => {
+                    // Ask the task to exit at its next cancellation point. A
+                    // task wedged in a non-cancellable await leaves its
+                    // spawned tokio task behind, but the replacement makes
+                    // its late completion stale.
+                    old_task.cancel.cancel();
+                    let replacement = old_task.replacement_for_retry();
+                    self.tasks
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), replacement.clone());
+                    self.record_indexing_error(&key, &replacement, cause);
+                }
+                None => self.try_spawn_next(),
+            }
         }
     }
 }
@@ -2689,6 +2803,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2808,6 +2924,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         let new_progress = BranchProgress::new();
         let new_task = Arc::new(BranchTask {
@@ -2817,6 +2935,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -2864,6 +2984,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         *registry.current_branch.lock().unwrap() = Some(key.clone());
 
@@ -3235,6 +3357,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry.tasks.lock().unwrap().insert(key.clone(), task);
 
@@ -3299,6 +3423,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -3351,6 +3477,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -3398,6 +3526,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -3423,7 +3553,7 @@ mod tests {
     }
 
     #[test]
-    fn test_on_task_complete_error_removes_task() {
+    fn test_on_task_complete_error_retries_once_then_pauses() {
         let registry = IndexerRegistry::new();
         let key = BranchKey {
             path: "admin/db/local/branch/main".to_string(),
@@ -3431,21 +3561,15 @@ mod tests {
         };
 
         let progress = BranchProgress::new();
-        let task = Arc::new(BranchTask {
-            progress: progress.clone(),
-            notify_count: AtomicU64::new(1),
-            next_commit: StdMutex::new(None),
-            cancel: tokio_util::sync::CancellationToken::new(),
-            store_clustering: std::sync::atomic::AtomicBool::new(false),
-            reset_chain: std::sync::atomic::AtomicBool::new(false),
-        });
+        let task = branch_task(&progress);
         registry
             .tasks
             .lock()
             .unwrap()
             .insert(key.clone(), task.clone());
 
-        // Block try_spawn_next from actually spawning.
+        // A dummy current branch keeps try_spawn_next from dispatching, so
+        // the retry stays queued and the failure count is observable.
         *registry.current_branch.lock().unwrap() = Some(BranchKey {
             path: "dummy".to_string(),
             branch: "dummy".to_string(),
@@ -3453,9 +3577,140 @@ mod tests {
 
         registry.on_task_complete(&key, TaskResult::Error("test error".to_string()), &task);
 
-        assert!(registry.tasks.lock().unwrap().get(&key).is_none());
+        assert!(registry.tasks.lock().unwrap().contains_key(&key));
+        assert_eq!(task.consecutive_failures.load(Ordering::SeqCst), 1);
+        assert!(registry.pending_queue.lock().unwrap().contains(&key));
         let (_, _, status, _, _, _, _) = progress.snapshot();
-        assert!(matches!(status, IndexStatus::Error(ref m) if m == "test error"));
+        assert!(
+            matches!(status, IndexStatus::Error(ref m) if m == "Error found while indexing, retrying. Cause: test error"),
+            "first failure must report the retry status, got {:?}",
+            status
+        );
+
+        registry.on_task_complete(
+            &key,
+            TaskResult::Error("test error again".to_string()),
+            &task,
+        );
+
+        assert!(registry.tasks.lock().unwrap().contains_key(&key));
+        assert_eq!(task.consecutive_failures.load(Ordering::SeqCst), 2);
+        assert!(task.paused.load(Ordering::SeqCst));
+        assert!(!registry.pending_queue.lock().unwrap().contains(&key));
+        let (_, _, status, _, _, _, _) = progress.snapshot();
+        assert!(
+            matches!(status, IndexStatus::Error(ref m) if m == "Error found while indexing, pausing indexing, cause: test error again"),
+            "second consecutive failure must pause with an actionable status, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_indexing_error_requeues_behind_pending_branches() {
+        let registry = IndexerRegistry::new();
+        let failed_key = BranchKey {
+            path: "admin/failed/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let other_key = BranchKey {
+            path: "admin/other/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let progress = BranchProgress::new();
+        let task = branch_task(&progress);
+        registry
+            .tasks
+            .lock()
+            .unwrap()
+            .insert(failed_key.clone(), task.clone());
+        registry.pending_queue.lock().unwrap().push_back(other_key);
+        *registry.current_branch.lock().unwrap() = Some(BranchKey {
+            path: "dummy".to_string(),
+            branch: "dummy".to_string(),
+        });
+
+        registry.record_indexing_error(&failed_key, &task, "boom".to_string());
+
+        let queue = registry.pending_queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].path, "admin/other/local/branch/main");
+        assert_eq!(queue[1], failed_key);
+    }
+
+    #[test]
+    fn test_indexing_error_second_failure_keeps_retry_while_other_work_queued() {
+        let registry = IndexerRegistry::new();
+        let failed_key = BranchKey {
+            path: "admin/failed/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let other_key = BranchKey {
+            path: "admin/other/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let progress = BranchProgress::new();
+        let task = branch_task(&progress);
+        task.consecutive_failures.store(1, Ordering::SeqCst);
+        registry
+            .tasks
+            .lock()
+            .unwrap()
+            .insert(failed_key.clone(), task.clone());
+        registry.pending_queue.lock().unwrap().push_back(other_key);
+        *registry.current_branch.lock().unwrap() = Some(BranchKey {
+            path: "dummy".to_string(),
+            branch: "dummy".to_string(),
+        });
+
+        registry.record_indexing_error(&failed_key, &task, "boom".to_string());
+
+        assert_eq!(task.consecutive_failures.load(Ordering::SeqCst), 2);
+        assert!(!task.paused.load(Ordering::SeqCst));
+        let queue = registry.pending_queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].path, "admin/other/local/branch/main");
+        assert_eq!(queue[1], failed_key);
+        drop(queue);
+        let (_, _, status, _, _, _, _) = progress.snapshot();
+        assert!(
+            matches!(status, IndexStatus::Error(ref m) if m == "Error found while indexing, retrying. Cause: boom"),
+            "a second failure with other work queued must keep the retry status, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_notify_resumes_paused_task() {
+        let registry = IndexerRegistry::new();
+        registry.set_config("http://localhost:8080".to_string(), "Basic abc".to_string());
+        let key = BranchKey {
+            path: "admin/db/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let progress = BranchProgress::new();
+        let task = branch_task(&progress);
+        task.consecutive_failures.store(2, Ordering::SeqCst);
+        task.paused.store(true, Ordering::SeqCst);
+        progress.set_error("Error found while indexing, pausing indexing, cause: boom".to_string());
+        registry
+            .tasks
+            .lock()
+            .unwrap()
+            .insert(key.clone(), task.clone());
+        *registry.current_branch.lock().unwrap() = Some(BranchKey {
+            path: "dummy".to_string(),
+            branch: "dummy".to_string(),
+        });
+
+        registry
+            .notify(key.path.clone(), key.branch.clone(), false, true)
+            .unwrap();
+
+        assert!(!task.paused.load(Ordering::SeqCst));
+        assert_eq!(task.consecutive_failures.load(Ordering::SeqCst), 0);
+        assert!(registry.pending_queue.lock().unwrap().contains(&key));
+        let (_, _, status, _, _, _, _) = progress.snapshot();
+        assert!(matches!(status, IndexStatus::Indexing));
     }
 
     #[test]
@@ -3470,6 +3725,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
 
         // Simulate AtHead with pending notify:
@@ -3512,6 +3769,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -3575,6 +3834,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
@@ -3717,6 +3978,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
+            consecutive_failures: AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
         });
         registry
             .tasks
