@@ -295,12 +295,13 @@ impl BranchProgress {
         *self.last_progress_at.lock().unwrap() = Some(Instant::now());
     }
 
-    /// Set the pending commit ID without starting the dead man's switch timer.
-    /// Used before the dispatch is sent to the worker, so the status API
-    /// can report which commit is upcoming. The timer starts when
-    /// set_current_commit is called after CGI headers are read.
+    /// Set the pending commit ID for the status API before dispatch.
     fn set_pending_commit(&self, commit: String) {
         *self.current_commit.lock().unwrap() = Some(commit);
+    }
+
+    fn start_dispatch(&self) {
+        self.reset_document_counters();
     }
 
     fn clear_current_commit(&self) {
@@ -421,20 +422,19 @@ struct BranchTask {
 /// Pure so the rule is unit-testable — the abort itself stays in
 /// check_dead_mans_switch.
 ///
-/// A task is stalled only when it is mid-push (`has_current_commit`,
-/// armed by set_current_commit), it has not finished its expected
-/// documents (a task waiting for the terminal line is not stuck), and
-/// the engine has reported no batch progress or heartbeat within the
-/// deadline. `progress_age` is None between a pending commit and the
-/// push start — that is not a stall.
+/// A task is stalled only while it owns the scheduler slot, it has not
+/// finished its expected documents (a task waiting for the terminal line is
+/// not stuck), and no progress has arrived within the deadline. The timer
+/// starts at dispatch so a handler stuck before CGI headers cannot wedge the
+/// one-at-a-time scheduler.
 fn dead_man_violation(
-    has_current_commit: bool,
+    is_current: bool,
     processed_docs: u64,
     total_docs: u64,
     progress_age: Option<Duration>,
     deadline: Duration,
 ) -> bool {
-    has_current_commit
+    is_current
         && !(total_docs > 0 && processed_docs >= total_docs)
         && matches!(progress_age, Some(age) if age > deadline)
 }
@@ -957,15 +957,14 @@ impl IndexerRegistry {
 
         progress.set_status_indexing();
 
-        // Set pending commit for the status API, but do NOT start the
-        // dead man's switch timer yet. The timer starts only after CGI
-        // headers are read (set_current_commit at line ~769), which is
-        // when the push actually begins. This prevents false positives
-        // when the worker is busy with other requests and the dispatch
-        // sits in the queue for a long time.
+        // Set pending commit for the status API, then arm the dead man's
+        // switch for the dispatch itself. The Prolog handler can block
+        // before it writes CGI headers; waiting for headers here would
+        // leave the scheduler slot occupied with no timer running.
         if let Some(ref c) = next_commit {
             progress.set_pending_commit(c.clone());
         }
+        progress.start_dispatch();
 
         let transport = match self.get_transport() {
             Ok(t) => t,
@@ -1319,6 +1318,7 @@ impl IndexerRegistry {
     fn check_dead_mans_switch_with_deadline(&self, deadline: Duration) {
         // Collect stalled tasks under the lock; eviction and rescheduling
         // happen after it is dropped (try_spawn_next takes the same lock).
+        let current_key = self.current_branch.lock().unwrap().clone();
         let mut stalled: Vec<(BranchKey, String)> = Vec::new();
         {
             let tasks = self.tasks.lock().unwrap();
@@ -1332,43 +1332,33 @@ impl IndexerRegistry {
                     total_docs,
                     _docs_sent,
                 ) = task.progress.snapshot();
-
-                // Only check tasks that are actively indexing (have a current_commit
-                // and have started the push — last_progress_at is set by
-                // set_current_commit, not set_pending_commit).
-                if let Some(ref commit) = current_commit {
-                    let age = task.progress.progress_age();
-                    if dead_man_violation(
-                        current_commit.is_some(),
-                        processed_docs,
-                        total_docs,
+                let is_current = current_key.as_ref() == Some(key);
+                let age = task.progress.progress_age();
+                if dead_man_violation(is_current, processed_docs, total_docs, age, deadline) {
+                    // Dead man's switch violation — abort the task, not the server.
+                    let age = age.unwrap_or_default();
+                    let commit = current_commit.as_deref().unwrap_or("pending");
+                    let msg = format!(
+                        "[FATAL] Indexer dead man's switch violation: \
+                         branch {} {} commit {} \
+                         no batch progress for {:?} (deadline {:?}) \
+                         processed_documents={} total_documents={} \
+                         commits_processed={} total_commits={} \
+                         — the engine reports batch progress or heartbeats \
+                         while work is in flight; silence indicates a stuck \
+                         call. Aborting this indexing task; the server continues",
+                        key.path,
+                        key.branch,
+                        commit,
                         age,
                         deadline,
-                    ) {
-                        // Dead man's switch violation — abort the task, not the server.
-                        let age = age.unwrap_or_default();
-                        let msg = format!(
-                            "[FATAL] Indexer dead man's switch violation: \
-                             branch {} {} commit {} \
-                             no batch progress for {:?} (deadline {:?}) \
-                             processed_documents={} total_documents={} \
-                             commits_processed={} total_commits={} \
-                             — the engine reports batch progress or heartbeats \
-                             while work is in flight; silence indicates a stuck \
-                             call. Aborting this indexing task; the server continues",
-                            key.path,
-                            key.branch,
-                            commit,
-                            age,
-                            deadline,
-                            processed_docs,
-                            total_docs,
-                            completed,
-                            total
-                        );
-                        eprintln!("{}", msg);
-                        stalled.push((key.clone(), msg));
-                    }
+                        processed_docs,
+                        total_docs,
+                        completed,
+                        total
+                    );
+                    eprintln!("{}", msg);
+                    stalled.push((key.clone(), msg));
                 }
             }
 
@@ -1837,6 +1827,11 @@ async fn run_commit_task(
     };
 
     // Read CGI headers from the pipe.
+    crate::log::log_info(format!(
+        "[indexer] waiting for CGI headers for {} {} commit={}",
+        key.path, key.branch, commit_id
+    ));
+    let headers_wait_start = Instant::now();
     let (status, headers, leftover_body) = {
         let cancel_clone = cancel.clone();
         tokio::select! {
@@ -1857,7 +1852,11 @@ async fn run_commit_task(
     }
 
     crate::log::log_info(format!(
-        "[indexer] CGI headers: status={}, leftover_body_len={}, headers={:?}",
+        "[indexer] CGI headers after {:?} for {} {} commit={}: status={}, leftover_body_len={}, headers={:?}",
+        headers_wait_start.elapsed(),
+        key.path,
+        key.branch,
+        commit_id,
         status,
         leftover_body.len(),
         headers
@@ -1952,6 +1951,11 @@ async fn run_commit_task(
     };
 
     // 6. Stream the NDJSON body (leftover + remaining pipe data) to vectorlink /push.
+    crate::log::log_info(format!(
+        "[indexer] streaming body to vectorlink for {} {} commit={}",
+        key.path, key.branch, actual_commit_id
+    ));
+    let push_started = Instant::now();
     let push_result = {
         let cancel_clone = cancel.clone();
         tokio::select! {
@@ -1970,6 +1974,23 @@ async fn run_commit_task(
             _ = cancel_clone.cancelled() => Err("task cancelled".to_string()),
         }
     };
+    match &push_result {
+        Ok(_) => crate::log::log_info(format!(
+            "[indexer] vectorlink push finished for {} {} commit={} in {:?}",
+            key.path,
+            key.branch,
+            actual_commit_id,
+            push_started.elapsed()
+        )),
+        Err(e) => crate::log::log_error(format!(
+            "[indexer] vectorlink push failed for {} {} commit={} after {:?}: {}",
+            key.path,
+            key.branch,
+            actual_commit_id,
+            push_started.elapsed(),
+            e
+        )),
+    }
 
     // Clear the current commit marker — the task is done.
     progress.clear_current_commit();
@@ -2585,7 +2606,7 @@ mod tests {
 
     #[test]
     fn test_dead_man_violation_idle_task_is_safe() {
-        // No current commit — the task is idle, the switch stays quiet.
+        // The task does not own the scheduler slot, so the switch stays quiet.
         assert!(!dead_man_violation(
             false,
             0,
@@ -2596,9 +2617,8 @@ mod tests {
     }
 
     #[test]
-    fn test_dead_man_violation_pending_commit_is_safe() {
-        // current_commit set via set_pending_commit leaves last_progress_at
-        // unset — age None means the push has not started, not a stall.
+    fn test_dead_man_violation_without_progress_timestamp_is_safe() {
+        // age None means no dispatch or progress timestamp is armed yet.
         assert!(!dead_man_violation(
             true,
             0,
@@ -2658,6 +2678,10 @@ mod tests {
     fn stalled_branch_task(progress: &Arc<BranchProgress>) -> Arc<BranchTask> {
         progress.set_total_documents(10);
         progress.set_current_commit("commit1".to_string());
+        branch_task(progress)
+    }
+
+    fn branch_task(progress: &Arc<BranchProgress>) -> Arc<BranchTask> {
         Arc::new(BranchTask {
             progress: progress.clone(),
             notify_count: AtomicU64::new(1),
@@ -2666,6 +2690,47 @@ mod tests {
             store_clustering: std::sync::atomic::AtomicBool::new(false),
             reset_chain: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[test]
+    fn test_start_dispatch_arms_watchdog_and_clears_document_counters() {
+        let progress = BranchProgress::new();
+        progress.set_total_documents(10);
+        progress.set_processed_documents(10);
+        progress.increment_documents_sent(10);
+
+        progress.start_dispatch();
+
+        let (_, _, _, _, processed_docs, total_docs, docs_sent) = progress.snapshot();
+        assert_eq!(processed_docs, 0);
+        assert_eq!(total_docs, 0);
+        assert_eq!(docs_sent, 0);
+        assert!(progress.progress_age().is_some());
+    }
+
+    #[test]
+    fn test_dead_mans_switch_evicts_dispatched_task_before_headers() {
+        let registry = IndexerRegistry::new();
+        let key = BranchKey {
+            path: "admin/db/local/branch/main".to_string(),
+            branch: "main".to_string(),
+        };
+        let progress = BranchProgress::new();
+        progress.start_dispatch();
+        *progress.last_progress_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        let task = branch_task(&progress);
+        registry
+            .tasks
+            .lock()
+            .unwrap()
+            .insert(key.clone(), task.clone());
+        *registry.current_branch.lock().unwrap() = Some(key.clone());
+
+        registry.check_dead_mans_switch_with_deadline(Duration::ZERO);
+
+        assert!(registry.tasks.lock().unwrap().get(&key).is_none());
+        assert!(task.cancel.is_cancelled());
+        assert!(registry.current_branch.lock().unwrap().is_none());
     }
 
     #[test]
