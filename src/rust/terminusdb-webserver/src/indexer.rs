@@ -2100,8 +2100,11 @@ async fn run_commit_task(
         )),
     }
 
-    // Clear the current commit marker — the task is done.
-    progress.clear_current_commit();
+    // A cancelled task can finish after its watchdog replacement took over;
+    // clearing here would disarm the replacement's timer through shared progress.
+    if !cancel.is_cancelled() {
+        progress.clear_current_commit();
+    }
 
     match push_result {
         Ok(_) => next_commit_result,
