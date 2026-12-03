@@ -933,17 +933,11 @@ impl IndexerRegistry {
     }
 
     /// Record one failed attempt for a branch job. The job goes back to the
-    /// round-robin queue; when it fails twice in a row and no other branch is
-    /// queued, it pauses until the next notify so a broken commit cannot loop.
+    /// round-robin queue; the second consecutive failure pauses it until the
+    /// next notify so a broken commit cannot loop or starve the other branches.
     fn record_indexing_error(&self, key: &BranchKey, task: &Arc<BranchTask>, cause: String) {
         let failures = task.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
-        let other_work_queued = self
-            .pending_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|queued| queued != key);
-        if failures >= 2 && !other_work_queued {
+        if failures >= 2 {
             task.paused.store(true, Ordering::SeqCst);
             task.progress.set_error(format!(
                 "Error found while indexing, pausing indexing, cause: {}",
@@ -3638,7 +3632,7 @@ mod tests {
     }
 
     #[test]
-    fn test_indexing_error_second_failure_keeps_retry_while_other_work_queued() {
+    fn test_indexing_error_second_failure_pauses_with_other_work_queued() {
         let registry = IndexerRegistry::new();
         let failed_key = BranchKey {
             path: "admin/failed/local/branch/main".to_string(),
@@ -3665,16 +3659,15 @@ mod tests {
         registry.record_indexing_error(&failed_key, &task, "boom".to_string());
 
         assert_eq!(task.consecutive_failures.load(Ordering::SeqCst), 2);
-        assert!(!task.paused.load(Ordering::SeqCst));
+        assert!(task.paused.load(Ordering::SeqCst));
         let queue = registry.pending_queue.lock().unwrap();
-        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].path, "admin/other/local/branch/main");
-        assert_eq!(queue[1], failed_key);
         drop(queue);
         let (_, _, status, _, _, _, _) = progress.snapshot();
         assert!(
-            matches!(status, IndexStatus::Error(ref m) if m == "Error found while indexing, retrying. Cause: boom"),
-            "a second failure with other work queued must keep the retry status, got {:?}",
+            matches!(status, IndexStatus::Error(ref m) if m == "Error found while indexing, pausing indexing, cause: boom"),
+            "a second failure must pause the branch, got {:?}",
             status
         );
     }
