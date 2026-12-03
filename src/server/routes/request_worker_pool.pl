@@ -46,6 +46,7 @@
 :- dynamic worker/3.  % worker(Queue, ThreadId, Alias)
 
 :- dynamic indexer_queue/1.
+:- dynamic indexer_handler_active/0.
 
 %% Watchdog state
 %%
@@ -619,7 +620,13 @@ worker_loop_iteration(Queue) :-
 %%  until that worker yields. To avoid this, we only call
 %%  garbage_collect_atoms when the atom count exceeds a threshold —
 %%  a suite mints ~16M atoms per run, so a low floor fires constantly
-%%  for little benefit.
+%%  for little benefit. An active indexer handler can sit in a foreign
+%%  call for minutes, so ordinary workers skip the global atom GC until
+%%  it finishes rather than queueing behind it.
+%% atom_gc_allowed is false while the indexer handler is in flight.
+atom_gc_allowed :-
+    \+ indexer_handler_active.
+
 cleanup_worker_state :-
     get_time(T0),
     garbage_collect,
@@ -627,7 +634,8 @@ cleanup_worker_state :-
     trim_stacks,
     get_time(T2),
     (   statistics(atoms, AtomCount),
-        AtomCount > 75000
+        AtomCount > 75000,
+        atom_gc_allowed
     ->  garbage_collect_atoms,
         get_time(T3),
         GCAtomTime is T3 - T2
@@ -819,9 +827,13 @@ handle_pipe_work(Request, HandlerModule, HandlerName, InputReadFd, OutputWriteFd
                 retractall_saved_request_for_request(Local_Id)
             ;   HandlerModule == indexer_worker
             ->  catch(
-                    (   indexer_worker:indexer_process_commit_handler(Request, OutStream)
-                    ->  true
-                    ;   handle_worker_error(OutStream, "Indexer worker handler failed")
+                    setup_call_cleanup(
+                        assertz(indexer_handler_active),
+                        (   indexer_worker:indexer_process_commit_handler(Request, OutStream)
+                        ->  true
+                        ;   handle_worker_error(OutStream, "Indexer worker handler failed")
+                        ),
+                        retractall(indexer_handler_active)
                     ),
                     Error,
                     (   json_log_error_formatted("Indexer worker handler error: ~q", [Error]),
@@ -1833,6 +1845,17 @@ test(cleanup_worker_state_abolishes_private_tables) :-
     assertion(current_table(rwp_table_probe(_), _)),
     cleanup_worker_state,
     assertion(\+ current_table(rwp_table_probe(_), _)).
+
+test(atom_gc_allowed_without_indexer_handler,
+     [setup(retractall(request_worker_pool:indexer_handler_active)),
+      cleanup(retractall(request_worker_pool:indexer_handler_active))]) :-
+    assertion(request_worker_pool:atom_gc_allowed).
+
+test(atom_gc_suppressed_while_indexer_handler_active,
+     [setup(retractall(request_worker_pool:indexer_handler_active)),
+      cleanup(retractall(request_worker_pool:indexer_handler_active))]) :-
+    assertz(request_worker_pool:indexer_handler_active),
+    assertion(\+ request_worker_pool:atom_gc_allowed).
 
 %% --- Watchdog mechanism ---
 
