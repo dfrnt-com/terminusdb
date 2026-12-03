@@ -53,15 +53,19 @@ indexer_process_commit_handler(Request, OutStream) :-
     get_dict(query, Request, QueryString),
     parse_query(QueryString, BranchName, CommitId, Mode),
     Mode == "next",
+    indexer_phase(Path, BranchName, at_head_check),
     (   indexer_next_commit(Path, BranchName, CommitId, NextCommitRaw)
     ->  true
     ;   NextCommitRaw = 'None'
     ),
     NextCommitRaw == 'None',
     !,
+    indexer_phase(Path, BranchName, commit_count),
     commit_count_for_branch(Path, BranchName, CommitCount),
+    indexer_phase(Path, BranchName, store_options),
     store_indices_for_branch(Path, BranchName, StoreIndices),
     store_clustering_for_branch(Path, BranchName, StoreClustering),
+    indexer_phase(Path, BranchName, headers),
     format(OutStream, 'Status: 200\n', []),
     format(OutStream, 'X-Commit-Id: ~w\n', [CommitId]),
     format(OutStream, 'X-Next-Commit: None\n', []),
@@ -77,6 +81,7 @@ indexer_process_commit_handler(Request, OutStream) :-
     get_dict(path, Request, Path),
     get_dict(query, Request, QueryString),
     parse_query(QueryString, BranchName, CommitId, Mode),
+    indexer_phase(Path, BranchName, resolve_commit),
     (   Mode == "next"
     ->  % CommitId is the last indexed commit — find the next one.
         (   indexer_next_commit(Path, BranchName, CommitId, NextCommitRaw)
@@ -90,31 +95,37 @@ indexer_process_commit_handler(Request, OutStream) :-
     ;   % mode=process — process the given commit directly.
         CommitToProcess = CommitId
     ),
+    indexer_phase(Path, BranchName, commit_count),
     (   commit_count_for_branch(Path, BranchName, CommitCount)
     ->  true
     ;   CommitCount = 0
     ),
+    indexer_phase(Path, BranchName, store_options),
     store_indices_for_branch(Path, BranchName, StoreIndices),
     store_clustering_for_branch(Path, BranchName, StoreClustering),
     % Compute document count using fast Rust change detection.
     % This is near-instant so we can include it in the same header block.
+    indexer_phase(Path, BranchName, count_documents),
     (   catch(count_indexable_documents(Path, BranchName, CommitToProcess, DocCount),
               _, DocCount = 0)
     ->  true
     ;   DocCount = 0
     ),
     % Find the next commit after the one we're processing (for the chain).
+    indexer_phase(Path, BranchName, next_commit),
     (   indexer_next_commit(Path, BranchName, CommitToProcess, NextCommit)
     ->  true
     ;   NextCommit = 'None'
     ),
     % Find the parent commit (predecessor) for the push URL.
+    indexer_phase(Path, BranchName, parent_commit),
     (   parent_commit_for_branch(Path, BranchName, CommitToProcess, ParentCommit)
     ->  true
     ;   ParentCommit = "none"
     ),
     % Write all CGI headers in a single block so read_cgi_headers parses
     % them correctly (it treats the first \n\n as end-of-headers).
+    indexer_phase(Path, BranchName, headers),
     format(OutStream, 'Status: 200\n', []),
     format(OutStream, 'X-Commit-Id: ~w\n', [CommitToProcess]),
     format(OutStream, 'X-Next-Commit: ~w\n', [NextCommit]),
@@ -125,6 +136,7 @@ indexer_process_commit_handler(Request, OutStream) :-
     format(OutStream, 'X-Store-Clustering: ~w\n', [StoreClustering]),
     format(OutStream, '\n', []),
     flush_output(OutStream),
+    indexer_phase(Path, BranchName, body),
     catch(
         (   indexer_process_commit(Path, BranchName, CommitToProcess, OutStream)
         ->  true
@@ -140,6 +152,13 @@ indexer_process_commit_handler(Request, OutStream) :-
             flush_output(OutStream)
         )
     ).
+
+%% indexer_phase(+Path, +BranchName, +Phase) is det.
+%%
+%  Emits one marker per pre-header step so a handler stuck before the CGI
+%  separator is identifiable from the last phase in the log.
+indexer_phase(Path, BranchName, Phase) :-
+    json_log_info_formatted("[indexer_worker] ~w ~w phase=~w", [Path, BranchName, Phase]).
 
 %% parse_query(+QueryString, -BranchName, -CommitId, -Mode) is det.
 %
