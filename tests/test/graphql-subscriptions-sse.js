@@ -173,6 +173,20 @@ describe('GraphQL subscriptions over SSE', function () {
     return res
   }
 
+  describe('CORS', function () {
+    it('should allow Content-Encoding in preflight responses', async function () {
+      const res = await fetch(sseUrl, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://example.com',
+          'Access-Control-Request-Headers': 'content-encoding,content-type',
+        },
+      })
+      expect(res.status).to.be.lessThan(400)
+      expect(res.headers.get('access-control-allow-headers')).to.include('Content-Encoding')
+    })
+  })
+
   describe('authentication', function () {
     it('should reject without Authorization header', async function () {
       const res = await fetch(sseUrl, {

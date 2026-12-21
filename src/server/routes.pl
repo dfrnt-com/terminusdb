@@ -4246,7 +4246,7 @@ cors_headers_dict(Request, Headers) :-
             'Access-Control-Allow-Origin': Origin,
             'Access-Control-Allow-Credentials': "true",
             'Access-Control-Allow-Methods': "GET, POST, PUT, DELETE, OPTIONS",
-            'Access-Control-Allow-Headers': "Authorization, Authorization-Remote, Accept, Accept-Encoding, Accept-Language, Host, Origin, Referer, Content-Type, Content-Length, Content-Range, Content-Disposition, Content-Description, X-HTTP-METHOD-OVERRIDE",
+            'Access-Control-Allow-Headers': "Authorization, Authorization-Remote, Accept, Accept-Encoding, Accept-Language, Host, Origin, Referer, Content-Type, Content-Length, Content-Encoding, Content-Range, Content-Disposition, Content-Description, X-HTTP-METHOD-OVERRIDE",
             'Access-Control-Max-Age': "1728000"
         }
     ;   Headers = _{}
