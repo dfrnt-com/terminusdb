@@ -15,6 +15,7 @@
 :- use_module(core(account)).
 :- use_module(core(transaction)).
 :- use_module(core(query)).
+:- use_module(library(memfile)).
 :- use_module(library(pcre), [re_replace/4]).
 
 descriptor_db_uri(System_DB, Desc, Database_Uri) :-
@@ -120,29 +121,28 @@ handle_graphql_request(System_DB, Auth, _Method, Path_Atom, Input_Stream, Respon
         assert_read_access(System_DB, Auth, Desc, type_filter{types:[instance,schema]}),
         get_or_create_graphql_context(Transaction, Graphql_Context),
 
-        %% Read the body to determine operation type and for execution.
-        %% The body is a JSON object with a "query" field.
-        read_body_string(Input_Stream, Content_Length, BodyString),
-        (   catch('$graphql':get_operation_type_from_body(Graphql_Context, BodyString, OperationType), _, fail)
-        ->  (   OperationType == mutation
-            ->  assert_write_access(System_DB, Auth, Desc, filter{type: instance}),
-                Effective_Method = post
-            ;   Effective_Method = get
-            )
-        ;   assert_write_access(System_DB, Auth, Desc, filter{type: instance}),
-            Effective_Method = post
-        ),
-
-        %% Re-open the body as a stream for handle_request to consume.
-        string_length(BodyString, BodyLength),
+        %% Seekable memory streams execute in serde without another copy.
+        %% Network input is copied once into a memory file so classification
+        %% can rewind the same bytes for execution.
         setup_call_cleanup(
-            open_string(BodyString, BodyIn),
-            (   Commit_Info0 = commit_info{author: Author, message: Message},
+            graphql_execution_stream(Input_Stream, Content_Length, Execution_Stream, Stream_Ownership),
+            (   stream_property(Execution_Stream, position(Position)),
+                (   catch('$graphql':get_operation_type_from_stream(Graphql_Context, Execution_Stream, OperationType), _, fail)
+                ->  (   OperationType == mutation
+                    ->  assert_write_access(System_DB, Auth, Desc, filter{type: instance}),
+                        Effective_Method = post
+                    ;   Effective_Method = get
+                    )
+                ;   assert_write_access(System_DB, Auth, Desc, filter{type: instance}),
+                    Effective_Method = post
+                ),
+                set_stream_position(Execution_Stream, Position),
+                Commit_Info0 = commit_info{author: Author, message: Message},
                 maybe_inject_auth_user(Auth, Commit_Info0, Commit_Info),
                 create_context(Transaction, Commit_Info, C),
                 catch(
                     with_transaction(C,
-                                     (   '$graphql':handle_request(Effective_Method, Graphql_Context, System_DB, Meta_DB, Commit_DB, Transaction, Auth, BodyLength, BodyIn, ResponseRaw, Is_Error, Author, Message, Compress_Ids),
+                                     (   '$graphql':handle_request(Effective_Method, Graphql_Context, System_DB, Meta_DB, Commit_DB, Transaction, Auth, Content_Length, Execution_Stream, ResponseRaw, Is_Error, Author, Message, Compress_Ids),
                                          die_if(Is_Error = true,
                                                 response(ResponseRaw)),
                                          (   var(Author)
@@ -171,13 +171,29 @@ handle_graphql_request(System_DB, Auth, _Method, Path_Atom, Input_Stream, Respon
                 ->  true
                 ;   Response = Response0)
             ),
-            close(BodyIn)
-        )
+            close_graphql_execution_stream(Stream_Ownership, Execution_Stream))
     ).
 
-%% read_body_string(+Stream, +Length, -String) is det.
-%%
-%% Reads exactly Length bytes from Stream into a string.
-read_body_string(Stream, Length, String) :-
-    read_string(Stream, Length, String).
+graphql_execution_stream(Input_Stream, _Content_Length, Input_Stream, borrowed) :-
+    stream_property(Input_Stream, position(Position)),
+    \+ stream_property(Input_Stream, file_no(_)),
+    catch(set_stream_position(Input_Stream, Position), _, fail),
+    !.
+graphql_execution_stream(Input_Stream, Content_Length, Execution_Stream, memory_file(MemoryFile)) :-
+    new_memory_file(MemoryFile),
+    catch(( setup_call_cleanup(
+                open_memory_file(MemoryFile, write, WriteStream, [type(binary), encoding(octet)]),
+                copy_stream_data(Input_Stream, WriteStream, Content_Length),
+                close(WriteStream)),
+            open_memory_file(MemoryFile, read, Execution_Stream, [type(binary), encoding(octet)])
+          ),
+          Error,
+          (   free_memory_file(MemoryFile),
+              throw(Error))).
+
+close_graphql_execution_stream(memory_file(MemoryFile), Stream) :-
+    !,
+    close(Stream),
+    free_memory_file(MemoryFile).
+close_graphql_execution_stream(borrowed, _).
 

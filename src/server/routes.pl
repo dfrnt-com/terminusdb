@@ -3561,26 +3561,25 @@ migration_handler(post,Path,Request,System_DB,Auth) :-
 %     The Rust webserver's matchit router prioritises static segments
 %     over wildcards, so this route takes precedence over the catch-all
 %     /api/*path fallback (registered in the "Fallback Path" section
-%     above, around line 125). The plugin's handler checks the
-%     Accept header: if text/event-stream, it starts an SSE subscription;
-%     otherwise it calls delegate_to_graphql/2, which calls
-%     handle_graphql_request/11 directly — bypassing graphql_handler
-%     below entirely.
+%     above, around line 125). Rust checks the Accept header before
+%     invoking the stream worker: ordinary GraphQL POSTs are dispatched
+%     through the finite pipe path and reach graphql_handler below;
+%     text/event-stream and application/x-ndjson requests enter the plugin.
 %
 %  3. Error handling (plugins/webserver_graphql_subs.pl)
-%     Because the plugin bypasses graphql_handler (and its
-%     handle_graphql_error catch block), errors thrown inside
-%     handle_graphql_request are caught by delegate_to_graphql's own
-%     catch and mapped to GraphQL error responses via graphql_error_map/4
-%     in the plugin. This is separate from plugin_error_response/2 in
-%     src/core/plugin_api/http.pl (which serves non-GraphQL plugin routes
-%     with TerminusDB api:ErrorResponse format). If you add new error
-%     terms in api_graphql.pl or capabilities.pl, you MUST add matching
-%     clauses in graphql_error_map/4 as well.
+%     Finite operations and subscriptions inside the plugin bypass
+%     graphql_handler (and its handle_graphql_error catch block). Errors
+%     thrown inside handle_graphql_request are caught by the plugin and
+%     mapped to GraphQL error responses via graphql_error_map/4. This is
+%     separate from plugin_error_response/2 in src/core/plugin_api/http.pl
+%     (which serves non-GraphQL plugin routes with TerminusDB
+%     api:ErrorResponse format). If you add new error terms in
+%     api_graphql.pl or capabilities.pl, you MUST add matching clauses in
+%     graphql_error_map/4 and handle_graphql_error/2.
 %
-%  The graphql_handler below is only reached when the SWI HTTP server
-%  backend is used directly (not the Rust webserver). It is kept for
-%  backwards compatibility but is not the primary dispatch path.
+%  The graphql_handler below serves ordinary GraphQL in both backends:
+%  directly in the SWI HTTP server backend and through the finite pipe
+%  path in the Rust webserver.
 %
 http:location(graphql,api(graphql),[]).
 :- http_handler(graphql(Path), cors_handler(Method, graphql_handler(Path), [add_payload(false),skip_authentication(true)]),
@@ -3591,34 +3590,49 @@ http:location(graphql,api(graphql),[]).
 graphql_handler(Method, Path_Atom, Request, System_DB, Auth) :-
     memberchk(input(Input), Request),
     memberchk(content_type(Content_Type), Request),
-    memberchk(content_length(Content_Length), Request),
     (   memberchk(search(Search), Request)
     ->  true
     ;   Search = []),
 
-    % GraphQL reads Input directly rather than through http_read_data/3.
-    catch((      max_body_size(MaxBodySize),
-                 (   Content_Length > MaxBodySize
-                 ->  throw(error(resource_error(max_request_size),
-                                 context(_, payload_too_large(MaxBodySize))))
-                 ;   true),
-                 param_value_search_optional(Search, compress_ids, boolean, true, Compress_Ids),
-                 param_value_search_optional(Search, xsd, non_empty_atom, '1.1', Xsd_Raw),
-                 xsd_version_param(Xsd_Raw, Xsd_Version),
-                 authenticate(System_DB, Request, Auth),
-                 with_xsd_version(Xsd_Version,
-                     handle_graphql_request(System_DB, Auth, Method, Path_Atom, Input, Response, Content_Type, Content_Length, New_Data_Version, Transaction_Meta_Data, Compress_Ids)),
-                 transaction_retry_count_from_meta_data(Transaction_Meta_Data, Transaction_Retry_Count),
-                 write_cors_headers(Request),
-                 write_data_version_header(New_Data_Version),
-                 write_transaction_retry_count_header(Transaction_Retry_Count),
-                 write('Status: 200'),nl,
-                 write('Content-Type: application/json'),nl,
-                 nl,
-                 write(Response)
+    % GraphQL reads input directly rather than through http_read_data/3.
+    catch((      (   content_encoded(Request, Encoding)
+                 ->  http_read_compressed_memory_stream(Request, Encoding, Graphql_MemoryFile, Graphql_Input, Content_Length),
+                     Input_Ownership = memory_file(Graphql_MemoryFile)
+                 ;   Graphql_Input = Input,
+                     memberchk(content_length(Content_Length), Request),
+                     Input_Ownership = borrowed
+                 ),
+                 call_cleanup(
+                     (   max_body_size(MaxBodySize),
+                         (   Content_Length > MaxBodySize
+                         ->  throw(error(resource_error(max_request_size),
+                                         context(_, payload_too_large(MaxBodySize))))
+                         ;   true),
+                         param_value_search_optional(Search, compress_ids, boolean, true, Compress_Ids),
+                         param_value_search_optional(Search, xsd, non_empty_atom, '1.1', Xsd_Raw),
+                         xsd_version_param(Xsd_Raw, Xsd_Version),
+                         authenticate(System_DB, Request, Auth),
+                         with_xsd_version(Xsd_Version,
+                             handle_graphql_request(System_DB, Auth, Method, Path_Atom, Graphql_Input, Response, Content_Type, Content_Length, New_Data_Version, Transaction_Meta_Data, Compress_Ids)),
+                         transaction_retry_count_from_meta_data(Transaction_Meta_Data, Transaction_Retry_Count),
+                         write_cors_headers(Request),
+                         write_data_version_header(New_Data_Version),
+                         write_transaction_retry_count_header(Transaction_Retry_Count),
+                         write('Status: 200'),nl,
+                         write('Content-Type: application/json'),nl,
+                         nl,
+                         write(Response)
+                     ),
+                     close_owned_graphql_input(Input_Ownership, Graphql_Input))
           ),
           E,
           handle_graphql_error(E, Request)).
+
+close_owned_graphql_input(memory_file(MemoryFile), Stream) :-
+    !,
+    close(Stream),
+    free_memory_file(MemoryFile).
+close_owned_graphql_input(borrowed, _).
 
 handle_graphql_error(error(resource_error(max_request_size), context(_, payload_too_large(MaxBodySize))), Request) :-
     !,
@@ -3663,6 +3677,24 @@ handle_graphql_error(error(bad_parameter_type(Param, Type, Value), _), Request) 
     cors_reply_json(Request,
                     json{'errors': [json{message: Msg}]},
                     [status(400)]).
+handle_graphql_error(error(unsupported_xsd_version(Version), _), Request) :-
+    format(string(Msg), "Unsupported xsd parameter value: ~q. XSD ~q canonical rendering requires enterprise edition.",
+           [Version, Version]),
+    cors_reply_json(Request,
+                    json{'errors': [json{message: Msg}]},
+                    [status(400)]).
+handle_graphql_error(error(json_parse_error(_Line, _Column), _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Malformed JSON in request body"}]},
+                    [status(400)]).
+handle_graphql_error(error(not_a_branch_descriptor(_), _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Not a branch descriptor"}]},
+                    [status(400)]).
+handle_graphql_error(error(requires_super_user, _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Super user access required"}]},
+                    [status(403)]).
 handle_graphql_error(E, Request) :-
     format(string(Msg), "Unexpected error in graphql: ~q",
            [E]),
@@ -3986,6 +4018,9 @@ api_error_http_reply(API, Error, Request) :-
     ;   JSON_Final = JSON),
     
     json_http_code(JSON_Final,Status),
+    (   Error = error(resource_error(max_request_size), context(_, payload_too_large(_)))
+    ->  format('Connection: close~n')
+    ;   true),
     cors_reply_json(Request,JSON_Final,[status(Status),serialize_unknown(true)]).
 
 api_error_http_reply(API, Error, Type, Request) :-
@@ -4006,6 +4041,9 @@ api_error_http_reply(API, Error, Type, Request) :-
     ;   JSON_Final = JSON),
     
     json_http_code(JSON_Final,Status),
+    (   Error = error(resource_error(max_request_size), context(_, payload_too_large(_)))
+    ->  format('Connection: close~n')
+    ;   true),
     cors_reply_json(Request,JSON_Final,[status(Status),serialize_unknown(true)]).
 
 api_report_errors(API,Request,Goal) :-

@@ -772,6 +772,32 @@ describe('GraphQL subscriptions over SSE', function () {
       const completeEvent = events.find(e => e._eventType === 'complete')
       expect(completeEvent).to.exist
     })
+
+    it('should execute a mutation with variables over SSE', async function () {
+      const auth = 'Basic ' + Buffer.from(agent.user + ':' + agent.password).toString('base64')
+      const mutationQuery = 'mutation($input: JSON!) { _insertDocuments(json: $input) }'
+      const variables = {
+        input: {
+          '@type': 'Product',
+          name: 'SSEVariableTest',
+          description: 'created via SSE variable',
+        },
+      }
+      const res = await fetch(sseUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: auth,
+        },
+        body: JSON.stringify({ query: mutationQuery, variables }),
+      })
+      expect(res.status).to.equal(200)
+
+      const nextEvent = await waitForSSEEvent(res.body, e => e._eventType === 'next', 10000)
+      expect(JSON.stringify(nextEvent)).to.include('_insertDocuments')
+      expect(JSON.stringify(nextEvent)).to.not.include('errors')
+    })
   })
 
   describe('_ChangeSet subscription', function () {

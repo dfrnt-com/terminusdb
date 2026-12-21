@@ -2573,7 +2573,13 @@ async fn dispatch_request_via_pipe(
     let body_bytes = match axum::body::to_bytes(body, *MAX_BODY_SIZE).await {
         Ok(bytes) => bytes,
         Err(err) if is_length_limit_error(&err) => {
-            return request_body_too_large_response(&parts.headers).into_response()
+            let path = parts.uri.path();
+            if path == "/api/graphql" || path.starts_with("/api/graphql/") {
+                // Transport refusals must keep the GraphQL error envelope;
+                // clients do not see the endpoint handler for an oversized body.
+                return graphql_request_body_too_large_response(&parts.headers).into_response();
+            }
+            return request_body_too_large_response(&parts.headers).into_response();
         }
         Err(_) => return plugin_error_response("failed to read request body").into_response(),
     };
@@ -3041,6 +3047,29 @@ async fn dispatch_stream_request(
     req: Request<Body>,
 ) -> impl IntoResponse {
     let (parts, body) = req.into_parts();
+    let accept = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if parts.method == axum::http::Method::POST
+        && pattern == "/api/graphql/*path"
+        && !accept.contains("text/event-stream")
+        && !accept.contains("application/x-ndjson")
+    {
+        // Ordinary GraphQL is a finite pipe request. The stream worker only
+        // owns SSE and NDJSON modes.
+        return dispatch_request_via_pipe(
+            "tdb_http_handler".to_string(),
+            "rust_handler".to_string(),
+            pattern,
+            false,
+            Request::from_parts(parts, body),
+        )
+        .await
+        .into_response();
+    }
+
     let content_encoding = parts
         .headers
         .get(header::CONTENT_ENCODING)
@@ -3332,6 +3361,25 @@ fn request_body_too_large_response(request_headers: &HeaderMap) -> Response<Body
     let mut response = Response::builder()
         .status(StatusCode::PAYLOAD_TOO_LARGE)
         .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    apply_cors_headers(&mut response, request_headers);
+    response
+}
+
+fn graphql_request_body_too_large_response(request_headers: &HeaderMap) -> Response<Body> {
+    let max_body_size = *MAX_BODY_SIZE;
+    let body = json!({
+        "errors": [{
+            "message": format!("Request body exceeds the configured limit of {} bytes (TERMINUSDB_MAX_BODY_SIZE)", max_body_size),
+            "extensions": {"code": "PAYLOAD_TOO_LARGE"}
+        }]
+    });
+    let mut response = Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
         .body(Body::from(body.to_string()))
         .unwrap();
     apply_cors_headers(&mut response, request_headers);
