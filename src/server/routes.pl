@@ -4625,38 +4625,69 @@ http_read_document_stream(Stream, Request, InputFormat) :-
     ;   http_read_raw_document_stream(Stream, Request)
     ).
 
-http_read_compressed_string(Request, ContentEncoding, TextEncoding, String) :-
-    new_memory_file(CompressedFile),
-    call_cleanup(
-        (   setup_call_cleanup(
-                open_memory_file(CompressedFile, write, CompressedOutput, [type(binary), encoding(octet)]),
-                http_read_data(Request, _, [to(stream(CompressedOutput))]),
-                close(CompressedOutput)),
-            setup_call_cleanup(
-                open_memory_file(CompressedFile, read, CompressedInput, [type(binary), encoding(octet)]),
-                http_read_compressed_stream(CompressedInput, ContentEncoding, TextEncoding, String),
-                close(CompressedInput))
-        ),
-        free_memory_file(CompressedFile)).
+bounded_request_input(Request, BoundedInput, Ownership) :-
+    memberchk(input(Input), Request),
+    (   memberchk(content_length(Length), Request)
+    ->  stream_range_open(Input, BoundedInput, [size(Length)]),
+        Ownership = owned
+    ;   memberchk(transfer_encoding(chunked), Request)
+    ->  http_chunked_open(Input, BoundedInput, []),
+        Ownership = owned
+    ;   BoundedInput = Input,
+        Ownership = borrowed
+    ).
 
-http_read_compressed_stream(CompressedInput, ContentEncoding, TextEncoding, String) :-
+close_bounded_request_input(owned, Stream) :-
+    !,
+    close(Stream).
+close_bounded_request_input(borrowed, _).
+
+drain_bounded_request_input(owned, Stream) :-
+    !,
+    setup_call_cleanup(
+        open_null_stream(Null),
+        copy_stream_data(Stream, Null),
+        close(Null)).
+drain_bounded_request_input(borrowed, _).
+
+copy_compressed_stream_to_memory_file(CompressedInput, ContentEncoding, MemoryFile, Size) :-
     max_body_size(MaxBodySize),
     CopyLimit is MaxBodySize + 1,
+    setup_call_cleanup(
+        open_memory_file(MemoryFile, write, WriteStream, [type(binary), encoding(octet)]),
+        setup_call_cleanup(
+            zopen(CompressedInput, Uncompressed_Stream, [close_parent(false), format(ContentEncoding), multi_part(false)]),
+            copy_stream_data(Uncompressed_Stream, WriteStream, CopyLimit),
+            close(Uncompressed_Stream)),
+        close(WriteStream)),
+    size_memory_file(MemoryFile, Size, octet),
+    (   Size > MaxBodySize
+    ->  throw(error(resource_error(max_request_size),
+                    context(_, payload_too_large(MaxBodySize))))
+    ;   true).
+
+copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, Size) :-
+    setup_call_cleanup(
+        bounded_request_input(Request, BoundedInput, Ownership),
+        (   copy_compressed_stream_to_memory_file(BoundedInput, ContentEncoding, MemoryFile, Size),
+            drain_bounded_request_input(Ownership, BoundedInput)
+        ),
+        close_bounded_request_input(Ownership, BoundedInput)).
+
+http_read_compressed_memory_stream(Request, ContentEncoding, MemoryFile, BodyStream, Size) :-
+    new_memory_file(MemoryFile),
+    catch(( copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, Size),
+            open_memory_file(MemoryFile, read, BodyStream, [type(binary), encoding(octet)])
+          ),
+          Error,
+          (   free_memory_file(MemoryFile),
+              throw(Error))).
+
+http_read_compressed_string(Request, ContentEncoding, TextEncoding, String) :-
     new_memory_file(MemoryFile),
     call_cleanup(
-        (   setup_call_cleanup(
-                open_memory_file(MemoryFile, write, WriteStream, [type(binary), encoding(octet)]),
-                setup_call_cleanup(
-                    zopen(CompressedInput, Uncompressed_Stream, [close_parent(false), format(ContentEncoding), multi_part(false)]),
-                    copy_stream_data(Uncompressed_Stream, WriteStream, CopyLimit),
-                    close(Uncompressed_Stream)),
-                close(WriteStream)),
-            size_memory_file(MemoryFile, Size, octet),
-            (   Size > MaxBodySize
-            ->  throw(error(resource_error(max_request_size),
-                            context(_, payload_too_large(MaxBodySize))))
-            ;   memory_file_to_string(MemoryFile, String, TextEncoding)
-            )
+        (   copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, _Size),
+            memory_file_to_string(MemoryFile, String, TextEncoding)
         ),
         free_memory_file(MemoryFile)).
 

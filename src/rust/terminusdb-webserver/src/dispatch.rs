@@ -8,7 +8,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use flate2::read::{GzDecoder, ZlibDecoder};
 use futures::Stream;
 use nix::unistd::pipe;
 use percent_encoding::percent_decode_str;
@@ -19,7 +18,6 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
     path::{Component, Path as StdPath, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -31,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::unix::pipe::Receiver;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tower_http::{decompression::RequestDecompressionLayer, map_request_body::MapRequestBodyLayer};
 
 /// A route registered by a Prolog plugin.
 #[derive(Clone, Debug)]
@@ -89,53 +88,6 @@ fn to_axum_pattern(path: &str) -> String {
 /// handlers exactly as it does in the native SWI-Prolog backend.
 fn normalize_dispatch_path(raw_path: &str) -> String {
     percent_decode_str(raw_path).decode_utf8_lossy().to_string()
-}
-
-#[derive(Debug)]
-enum DecompressionError {
-    TooLarge,
-    Invalid(String),
-}
-
-fn decompress_limited<R: Read>(
-    decoder: R,
-    encoding: &str,
-    max_body_size: usize,
-) -> Result<Vec<u8>, DecompressionError> {
-    let limit = (max_body_size as u64).saturating_add(1);
-    let mut out = Vec::new();
-    decoder.take(limit).read_to_end(&mut out).map_err(|e| {
-        DecompressionError::Invalid(format!("{} decompression failed: {}", encoding, e))
-    })?;
-    if out.len() > max_body_size {
-        Err(DecompressionError::TooLarge)
-    } else {
-        Ok(out)
-    }
-}
-
-/// Decompress a request body according to the `Content-Encoding` header.
-///
-/// SWI-Prolog's native HTTP server handles `Content-Encoding` automatically.
-/// tower-http 0.4 does not include request decompression, so we perform it
-/// inline before handing the body to the Prolog dispatcher.
-fn decompress_request_body(
-    content_encoding: Option<&str>,
-    body: &[u8],
-) -> Result<Vec<u8>, DecompressionError> {
-    match content_encoding {
-        Some("gzip") => decompress_limited(GzDecoder::new(body), "gzip", *MAX_BODY_SIZE),
-        Some("deflate") => {
-            // Node.js's zlib.deflateSync produces zlib-wrapped deflate (RFC 1950),
-            // so we use ZlibDecoder rather than raw DeflateDecoder.
-            decompress_limited(ZlibDecoder::new(body), "deflate", *MAX_BODY_SIZE)
-        }
-        Some(encoding) => Err(DecompressionError::Invalid(format!(
-            "unsupported Content-Encoding: {}",
-            encoding
-        ))),
-        None => Ok(body.to_vec()),
-    }
 }
 
 /// Unique identifier for an active streaming response.
@@ -1603,7 +1555,15 @@ pub fn build_plugin_router(routes: Vec<PluginRoute>) -> Router {
         // exact routes.
     }
 
+    decompress_plugin_requests(router)
+}
+
+fn decompress_plugin_requests(router: Router) -> Router {
+    // Axum applies later layers first: decompress, then map the changed body
+    // back to axum::body::Body for the handler interface.
     router
+        .layer(MapRequestBodyLayer::new(Body::new))
+        .layer(RequestDecompressionLayer::new())
 }
 
 /// A pool of Prolog handlers for a single endpoint.
@@ -1800,7 +1760,7 @@ pub fn build_stream_router(streams: Vec<PluginStream>) -> Router {
             _ => router,
         };
     }
-    router
+    decompress_plugin_requests(router)
 }
 
 /// Serve a static file for a single plugin-registered prefix.
@@ -2617,19 +2577,6 @@ async fn dispatch_request_via_pipe(
         }
         Err(_) => return plugin_error_response("failed to read request body").into_response(),
     };
-    let content_encoding = parts
-        .headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok());
-    let body_bytes = match decompress_request_body(content_encoding, &body_bytes) {
-        Ok(bytes) => bytes,
-        Err(DecompressionError::TooLarge) => {
-            return request_body_too_large_response(&parts.headers).into_response()
-        }
-        Err(DecompressionError::Invalid(msg)) => {
-            return plugin_error_response(&msg).into_response()
-        }
-    };
 
     let method = parts.method.to_string();
     let path = normalize_dispatch_path(parts.uri.path());
@@ -3409,13 +3356,16 @@ fn plugin_error_response(message: &str) -> Response<Body> {
 #[cfg(test)]
 mod path_tests {
     use super::{
-        decompress_limited, decompress_request_body, is_length_limit_error,
-        normalize_dispatch_path, request_body_too_large_response, DecompressionError,
+        decompress_plugin_requests, is_length_limit_error, normalize_dispatch_path,
+        request_body_too_large_response,
     };
     use crate::config::MAX_BODY_SIZE;
     use axum::{
         body::Body,
-        http::{header, HeaderMap, HeaderValue, StatusCode},
+        http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+        Router,
     };
 
     #[test]
@@ -3452,47 +3402,56 @@ mod path_tests {
         assert_eq!(normalize_dispatch_path("/api/info/"), "/api/info/");
     }
 
-    #[test]
-    fn decompresses_gzip_request_body() {
+    #[tokio::test]
+    async fn request_decompression_preserves_the_decompressed_body_limit() {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write;
-        let original = b"{\"hello\":\"world\"}";
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(original).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let out = decompress_request_body(Some("gzip"), &compressed).unwrap();
-        assert_eq!(out, original);
-    }
+        use tower::ServiceExt;
 
-    #[test]
-    fn decompresses_deflate_request_body() {
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
-        let original = b"{\"hello\":\"world\"}";
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(original).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let out = decompress_request_body(Some("deflate"), &compressed).unwrap();
-        assert_eq!(out, original);
-    }
+        async fn read_limited(req: Request<Body>) -> Response {
+            match axum::body::to_bytes(req.into_body(), 5).await {
+                Ok(bytes) => bytes.len().to_string().into_response(),
+                Err(err) if is_length_limit_error(&err) => {
+                    StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                }
+                Err(_) => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
 
-    #[test]
-    fn decompression_limit_accepts_exact_and_refuses_one_over() {
-        use flate2::read::GzDecoder;
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-        use std::io::Write;
-        let original = b"12345";
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(original).unwrap();
-        let compressed = encoder.finish().unwrap();
+        fn compressed(body: &[u8]) -> Vec<u8> {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        }
 
-        let exact = decompress_limited(GzDecoder::new(&compressed[..]), "gzip", 5).unwrap();
-        assert_eq!(exact, original);
-        let over = decompress_limited(GzDecoder::new(&compressed[..]), "gzip", 4);
-        assert!(matches!(over, Err(DecompressionError::TooLarge)));
+        let app = decompress_plugin_requests(Router::new().route("/", post(read_limited)));
+        let exact = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed(b"12345")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), StatusCode::OK);
+
+        let over = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed(b"123456")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

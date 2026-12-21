@@ -13,12 +13,11 @@ swipl = { version = "0.3.16", features = ["serde"] }
 futures = "0.3.31"
 lazy_static = "1.4.0"
 tokio-stream = "0.1.18"
-tower-http = { version = "0.6.2", features = ["decompression-gzip", "decompression-deflate"] }
+tower-http = { version = "0.6.2", features = ["decompression-gzip", "decompression-deflate", "map-request-body"] }
 percent-encoding = "2.3.1"
 nix = { version = "0.31", features = ["fs"] }
 hyper = "1.5.2"
 hyper-util = { version = "0.1.10", features = ["full"] }
-flate2 = "1.0"
 uuid = { version = "1.10", features = ["v4"] }
 libc = "0.2"
 log = "0.4"
@@ -32,4 +31,5 @@ notify = "8.2.2"
 
 [dev-dependencies]
 tower = { version = "0.4.13", features = ["util"] }
+flate2 = "1.0"
 tempfile = "3.14.0"
