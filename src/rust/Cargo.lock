@@ -6467,6 +6467,7 @@ name = "terminusdb-webserver"
 version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
+ "flate2",
  "futures",
  "http-body 1.1.0",
  "http-body-util",
