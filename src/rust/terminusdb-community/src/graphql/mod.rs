@@ -9,7 +9,10 @@ use terminusdb_store_prolog::terminus_store::Layer;
 use lazy_static::lazy_static;
 use lru::LruCache;
 use regex::Regex;
-use std::{collections::HashMap, io::Read};
+use std::{
+    collections::HashMap,
+    io::{BufReader, Read},
+};
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},
@@ -305,14 +308,54 @@ struct VariablesPreservingRequest {
     variables: Option<InputValue<DefaultScalarValue>>,
 }
 
+fn into_graphql_request(req: VariablesPreservingRequest) -> GraphQLRequest {
+    GraphQLRequest::new(req.query, req.operation_name, req.variables)
+}
+
 /// Parse JSON bytes into a `GraphQLRequest`, preserving variable precision.
 fn parse_graphql_request(buf: &[u8]) -> Result<GraphQLRequest, serde_json::Error> {
-    let req: VariablesPreservingRequest = serde_json::from_slice(buf)?;
-    Ok(GraphQLRequest::new(
-        req.query,
-        req.operation_name,
-        req.variables,
-    ))
+    serde_json::from_slice(buf).map(into_graphql_request)
+}
+
+fn parse_graphql_request_parts<R: Read>(
+    reader: R,
+) -> Result<VariablesPreservingRequest, serde_json::Error> {
+    // serde_json reads one byte at a time; keep Prolog stream reads buffered.
+    serde_json::from_reader(BufReader::new(reader))
+}
+
+#[derive(Deserialize)]
+struct QueryOnlyRequest {
+    query: Option<String>,
+}
+
+fn query_string_from_body(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<QueryOnlyRequest>(body)
+        .ok()
+        .and_then(|request| request.query)
+        .filter(|query| !query.is_empty())
+}
+
+fn operation_type_from_query(type_collection: &TerminusTypeCollectionInfo, query: String) -> Atom {
+    let root_node = get_or_create_subscription_root_node(type_collection);
+    let source = Box::new(query);
+    let document = match parse_document_source::<DefaultScalarValue>(&source, &root_node.schema) {
+        Ok(doc) => doc,
+        Err(_) => return Atom::new("mutation"),
+    };
+
+    for def in &document {
+        if let Definition::Operation(op) = def {
+            let op_type = match op.item.operation_type {
+                juniper::OperationType::Query => "query",
+                juniper::OperationType::Mutation => "mutation",
+                juniper::OperationType::Subscription => "subscription",
+            };
+            return Atom::new(op_type);
+        }
+    }
+
+    Atom::new("mutation")
 }
 
 /// Serialize a GraphQL response, post-processing number markers.
@@ -506,14 +549,10 @@ predicates! {
         graphql_context_term.unify(type_collection)
     }
     #[module("$graphql")]
-    semidet fn handle_request(context, method_term, graphql_context_term, system_term, meta_term, commit_term, transaction_term, auth_term, content_length_term, input_stream_term, response_term, is_error_term, author_term, message_term, compress_ids_term) {
-        let mut input: ReadablePrologStream = input_stream_term.get_ex()?;
-        let len = content_length_term.get_ex::<u64>()? as usize;
-        let mut buf = vec![0;len];
-        context.try_or_die_generic(input.read_exact(&mut buf))?;
-
-        let request = match parse_graphql_request(&buf) {
-            Ok(r) => r,
+    semidet fn handle_request(context, method_term, graphql_context_term, system_term, meta_term, commit_term, transaction_term, auth_term, _content_length_term, input_stream_term, response_term, is_error_term, author_term, message_term, compress_ids_term) {
+        let input: ReadablePrologStream = input_stream_term.get_ex()?;
+        let parts = match parse_graphql_request_parts(input) {
+            Ok(parts) => parts,
             Err(error) => return context.raise_exception(&term!{context: error(json_parse_error(#error.line() as u64, #error.column() as u64), _)}?)
         };
 
@@ -522,25 +561,22 @@ predicates! {
         // Defense in depth: reject mutations on GET.
         let method: Atom = method_term.get_ex()?;
         if method.name() == "get" {
-            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                if let Some(query_str) = json_val.get("query").and_then(|v| v.as_str()) {
-                    let root_node = get_or_create_subscription_root_node(&type_collection);
-                    let source = Box::new(query_str.to_string());
-                    if let Ok(document) = parse_document_source::<DefaultScalarValue>(&source, &root_node.schema) {
-                        for def in &document {
-                            if let Definition::Operation(op) = def {
-                                if op.item.operation_type == juniper::OperationType::Mutation {
-                                    let error_response = r#"{"errors":[{"message":"Mutations are not allowed via GET. Use POST instead."}]}"#;
-                                    is_error_term.unify(true)?;
-                                    return response_term.unify(error_response.to_string());
-                                }
-                                break;
-                            }
+            let root_node = get_or_create_subscription_root_node(&type_collection);
+            let source = Box::new(parts.query.clone());
+            if let Ok(document) = parse_document_source::<DefaultScalarValue>(&source, &root_node.schema) {
+                for def in &document {
+                    if let Definition::Operation(op) = def {
+                        if op.item.operation_type == juniper::OperationType::Mutation {
+                            let error_response = r#"{"errors":[{"message":"Mutations are not allowed via GET. Use POST instead."}]}"#;
+                            is_error_term.unify(true)?;
+                            return response_term.unify(error_response.to_string());
                         }
+                        break;
                     }
                 }
             }
         }
+        let request = into_graphql_request(parts);
 
         let execution_context = GraphQLExecutionContext::new_from_context_terms(type_collection, context, auth_term, system_term, meta_term, commit_term, transaction_term, author_term, message_term, compress_ids_term)?;
         execution_context.execute_query(request,
@@ -567,31 +603,7 @@ predicates! {
         let type_collection: TerminusTypeCollectionInfo = graphql_context_term.get_ex()?;
         let query: String = query_string_term.get_ex()?;
 
-        let root_node = get_or_create_subscription_root_node(&type_collection);
-        let source = Box::new(query);
-        let document = match parse_document_source::<DefaultScalarValue>(&source, &root_node.schema) {
-            Ok(doc) => doc,
-            Err(_) => {
-                // Parse failure: default to mutation for safety
-                return operation_type_term.unify(Atom::new("mutation"));
-            }
-        };
-
-        // Find the first operation definition and return its type.
-        // If no operation is found, default to mutation.
-        for def in &document {
-            if let Definition::Operation(op) = def {
-                let op_type = match op.item.operation_type {
-                    juniper::OperationType::Query => "query",
-                    juniper::OperationType::Mutation => "mutation",
-                    juniper::OperationType::Subscription => "subscription",
-                };
-                return operation_type_term.unify(Atom::new(op_type));
-            }
-        }
-
-        // No operation found: default to mutation
-        operation_type_term.unify(Atom::new("mutation"))
+        operation_type_term.unify(operation_type_from_query(&type_collection, query))
     }
 
     /// get_operation_type_from_body(+GraphqlContext, +BodyString, -OperationType)
@@ -604,49 +616,52 @@ predicates! {
     #[module("$graphql")]
     semidet fn get_operation_type_from_body(_context, graphql_context_term, body_string_term, operation_type_term) {
         let type_collection: TerminusTypeCollectionInfo = graphql_context_term.get_ex()?;
-        let body: String = body_string_term.get_ex()?;
+        let body: Vec<u8> = body_string_term.get_ex()?;
 
-        // Parse JSON body with serde_json — much faster than Prolog json_read_dict.
-        let query_string: String = match serde_json::from_str::<serde_json::Value>(&body) {
-            Ok(json) => {
-                match json.get("query").and_then(|v| v.as_str()) {
-                    Some(q) => q.to_string(),
-                    None => return operation_type_term.unify(Atom::new("mutation")),
-                }
-            }
-            Err(_) => return operation_type_term.unify(Atom::new("mutation")),
+        let query_string = match query_string_from_body(&body) {
+            Some(query) => query,
+            None => return operation_type_term.unify(Atom::new("mutation")),
         };
 
-        let root_node = get_or_create_subscription_root_node(&type_collection);
-        let source = Box::new(query_string);
-        let document = match parse_document_source::<DefaultScalarValue>(&source, &root_node.schema) {
-            Ok(doc) => doc,
-            Err(_) => return operation_type_term.unify(Atom::new("mutation")),
-        };
+        operation_type_term.unify(operation_type_from_query(&type_collection, query_string))
+    }
 
-        for def in &document {
-            if let Definition::Operation(op) = def {
-                let op_type = match op.item.operation_type {
-                    juniper::OperationType::Query => "query",
-                    juniper::OperationType::Mutation => "mutation",
-                    juniper::OperationType::Subscription => "subscription",
-                };
-                return operation_type_term.unify(Atom::new(op_type));
-            }
+    /// get_query_from_body(+BodyString, -QueryString)
+    ///
+    /// Extracts the GraphQL query field without materialising the variables
+    /// payload.
+    #[module("$graphql")]
+    semidet fn get_query_from_body(_context, body_string_term, query_string_term) {
+        let body: Vec<u8> = body_string_term.get_ex()?;
+        match query_string_from_body(&body) {
+            Some(query) => query_string_term.unify(query),
+            None => fail(),
         }
+    }
 
-        operation_type_term.unify(Atom::new("mutation"))
+    /// get_operation_type_from_stream(+GraphqlContext, +InputStream, -OperationType)
+    ///
+    /// Serde skips the variable payload while extracting the query field,
+    /// so classification does not materialise the variables.
+    #[module("$graphql")]
+    semidet fn get_operation_type_from_stream(_context, graphql_context_term, input_stream_term, operation_type_term) {
+        let type_collection: TerminusTypeCollectionInfo = graphql_context_term.get_ex()?;
+        let input: ReadablePrologStream = input_stream_term.get_ex()?;
+        let query_string = match serde_json::from_reader::<_, QueryOnlyRequest>(BufReader::new(input)) {
+            Ok(request) => match request.query {
+                Some(query) if !query.is_empty() => query,
+                _ => return operation_type_term.unify(Atom::new("mutation")),
+            },
+            Err(_) => return operation_type_term.unify(Atom::new("mutation")),
+        };
+        operation_type_term.unify(operation_type_from_query(&type_collection, query_string))
     }
 
     #[module("$graphql")]
-    semidet fn handle_system_request(context, _method_term, system_term, auth_term, content_length_term, input_stream_term, response_term) {
-        let mut input: ReadablePrologStream = input_stream_term.get_ex()?;
-        let len = content_length_term.get_ex::<u64>()? as usize;
-        let mut buf = vec![0;len];
-        context.try_or_die_generic(input.read_exact(&mut buf))?;
-
-        let request = match parse_graphql_request(&buf) {
-            Ok(r) => r,
+    semidet fn handle_system_request(context, _method_term, system_term, auth_term, _content_length_term, input_stream_term, response_term) {
+        let input: ReadablePrologStream = input_stream_term.get_ex()?;
+        let request = match parse_graphql_request_parts(input) {
+            Ok(parts) => into_graphql_request(parts),
             Err(error) => return context.raise_exception(&term!{context: error(json_parse_error(#error.line() as u64, #error.column() as u64), _)}?)
         };
 
@@ -907,6 +922,8 @@ pub fn register() {
     register_handle_request();
     register_get_operation_type();
     register_get_operation_type_from_body();
+    register_get_query_from_body();
+    register_get_operation_type_from_stream();
     register_handle_system_request();
     register_parse_subscription_query();
     register_resolve_subscription_event();

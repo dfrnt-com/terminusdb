@@ -1,4 +1,5 @@
 const { expect } = require('chai')
+const zlib = require('zlib')
 const { Agent, db, document, optimize } = require('../lib')
 const api = require('../lib/api')
 
@@ -171,6 +172,20 @@ describe('GraphQL subscriptions over SSE', function () {
     res._abortController = controller
     return res
   }
+
+  describe('CORS', function () {
+    it('should allow Content-Encoding in preflight responses', async function () {
+      const res = await fetch(sseUrl, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://example.com',
+          'Access-Control-Request-Headers': 'content-encoding,content-type',
+        },
+      })
+      expect(res.status).to.be.lessThan(400)
+      expect(res.headers.get('access-control-allow-headers')).to.include('Content-Encoding')
+    })
+  })
 
   describe('authentication', function () {
     it('should reject without Authorization header', async function () {
@@ -771,6 +786,57 @@ describe('GraphQL subscriptions over SSE', function () {
       expect(JSON.stringify(nextEvent)).to.include('_insertDocuments')
       const completeEvent = events.find(e => e._eventType === 'complete')
       expect(completeEvent).to.exist
+    })
+
+    it('should execute a mutation with variables over SSE', async function () {
+      const auth = 'Basic ' + Buffer.from(agent.user + ':' + agent.password).toString('base64')
+      const mutationQuery = 'mutation($input: JSON!) { _insertDocuments(json: $input) }'
+      const variables = {
+        input: {
+          '@type': 'Product',
+          name: 'SSEVariableTest',
+          description: 'created via SSE variable',
+        },
+      }
+      const res = await fetch(sseUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: auth,
+        },
+        body: JSON.stringify({ query: mutationQuery, variables }),
+      })
+      expect(res.status).to.equal(200)
+
+      const nextEvent = await waitForSSEEvent(res.body, e => e._eventType === 'next', 10000)
+      expect(JSON.stringify(nextEvent)).to.include('_insertDocuments')
+      expect(JSON.stringify(nextEvent)).to.not.include('errors')
+    })
+
+    it('should reject a truncated gzip control body before execution', async function () {
+      const auth = 'Basic ' + Buffer.from(agent.user + ':' + agent.password).toString('base64')
+      const mutationQuery = 'mutation($input: JSON!) { _insertDocuments(json: $input) }'
+      const variables = {
+        input: {
+          '@type': 'Product',
+          name: 'TruncatedGzipTest',
+        },
+      }
+      const compressed = zlib.gzipSync(JSON.stringify({ query: mutationQuery, variables }))
+      const truncated = compressed.subarray(0, compressed.length - 8)
+      const res = await fetch(sseUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+          Accept: 'text/event-stream',
+          Authorization: auth,
+        },
+        body: truncated,
+      })
+      expect(res.status).to.not.equal(200)
+      cancelBody(res)
     })
   })
 

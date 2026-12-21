@@ -101,7 +101,7 @@ function postBody (port, requestPath, body, options = {}) {
         const text = Buffer.concat(chunks).toString()
         let json = null
         try { json = JSON.parse(text) } catch (e) { }
-        resolve({ status: response.statusCode, json, text })
+        resolve({ status: response.statusCode, json, text, headers: response.headers })
       })
     })
     request.on('error', reject)
@@ -117,6 +117,7 @@ function expectAccepted (response) {
 
 function expectPayloadTooLarge (response) {
   expect(response.status, response.text).to.equal(413)
+  expect(response.headers.connection).to.equal('close')
   expect(response.json).to.be.an('object')
   expect(response.json['api:status']).to.equal('api:payload_too_large')
   expect(response.json['api:error']['@type']).to.equal('api:RequestBodyTooLarge')
@@ -127,6 +128,7 @@ function expectPayloadTooLarge (response) {
 
 function expectGraphqlPayloadTooLarge (response) {
   expect(response.status, response.text).to.equal(413)
+  expect(response.headers.connection).to.equal('close')
   expect(response.json).to.be.an('object')
   expect(response.json.errors).to.be.an('array').with.lengthOf(1)
   expect(response.json.errors[0].extensions.code).to.equal('PAYLOAD_TOO_LARGE')
@@ -255,6 +257,36 @@ describe('Request body limit', function () {
         expectAccepted(response)
       })
 
+      it('accepts a UTF-8 GraphQL body', async function () {
+        const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, Buffer.from('{"query":"{ __typename } # Gödel"}', 'utf8'))
+        expectAccepted(response)
+      })
+
+      it('accepts a compressed GraphQL body at the configured decompressed limit', async function () {
+        const compressed = zlib.gzipSync(graphqlBody(CAP))
+        const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, compressed, {
+          headers: { 'Content-Encoding': 'gzip' },
+        })
+        expectAccepted(response)
+      })
+
+      it('accepts a chunked compressed GraphQL body at the configured decompressed limit', async function () {
+        const compressed = zlib.gzipSync(graphqlBody(CAP))
+        const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, compressed, {
+          chunked: true,
+          headers: { 'Content-Encoding': 'gzip' },
+        })
+        expectAccepted(response)
+      })
+
+      it('accepts a deflate GraphQL body at the configured decompressed limit', async function () {
+        const compressed = zlib.deflateSync(graphqlBody(CAP))
+        const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, compressed, {
+          headers: { 'Content-Encoding': 'deflate' },
+        })
+        expectAccepted(response)
+      })
+
       it('refuses a GraphQL body over the configured limit', async function () {
         const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, graphqlBody(CAP + 1))
         expectGraphqlPayloadTooLarge(response)
@@ -264,6 +296,15 @@ describe('Request body limit', function () {
         it('accepts a finite GraphQL operation over SSE above the subscription ceiling', async function () {
           const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, graphqlBody(CAP), {
             headers: { Accept: 'text/event-stream' },
+          })
+          expect(response.status, response.text).to.equal(200)
+          expect(response.text).to.include('event: complete')
+        })
+
+        it('accepts a compressed finite GraphQL operation over SSE', async function () {
+          const compressed = zlib.gzipSync(graphqlBody(CAP))
+          const response = await postBody(port, `/api/graphql/admin/woql-${backend}`, compressed, {
+            headers: { Accept: 'text/event-stream', 'Content-Encoding': 'gzip' },
           })
           expect(response.status, response.text).to.equal(200)
           expect(response.text).to.include('event: complete')

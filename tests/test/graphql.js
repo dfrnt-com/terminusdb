@@ -2896,6 +2896,8 @@ query EverythingQuery {
       })
 
       expect(res.status).to.equal(403)
+      const body = await res.json()
+      expect(body.errors[0].extensions.code).to.equal('FORBIDDEN')
     })
 
     it('rejects read-only user GraphQL mutation via GET with 403', async function () {
@@ -2917,6 +2919,37 @@ query EverythingQuery {
       )
 
       expect(res.status).to.equal(403)
+    })
+
+    it('returns NOT_FOUND for an unresolvable GraphQL descriptor', async function () {
+      const res = await fetch(`${readOnlyAgent.baseUrl}/api/graphql/missing-org/missing-db/local/branch/main`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: readOnlyAuth,
+        },
+        body: JSON.stringify({ query: '{ Person { _id } }' }),
+      })
+
+      expect(res.status).to.equal(404)
+      const body = await res.json()
+      expect(body.errors[0].extensions.code).to.equal('NOT_FOUND')
+    })
+
+    it('returns BAD_REQUEST for malformed GraphQL JSON', async function () {
+      const graphqlPath = `/api/graphql/${agent.orgName}/${agent.dbName}`
+      const res = await fetch(`${readOnlyAgent.baseUrl}${graphqlPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: writeNoMetaAuth,
+        },
+        body: '{',
+      })
+
+      expect(res.status).to.equal(400)
+      const body = await res.json()
+      expect(body.errors[0].extensions.code).to.equal('BAD_REQUEST')
     })
 
     // --- Write user without meta_read tests ---

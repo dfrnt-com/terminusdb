@@ -21,18 +21,13 @@
 :- use_module(library(terminus_store)).
 
 %% ---------------------------------------------------------------------------
-%% SSE subscription stream route on POST /api/graphql/*path.
-%% Accept: text/event-stream → SSE subscription; otherwise delegate to
-%% the regular GraphQL HTTP handler. Coexists with the catch-all /api/{*path}
-%% route because matchit prioritizes static segments over wildcards.
-%%
-%% NOTE: This plugin route intercepts POST /api/graphql/*path BEFORE the
-%% catch-all /api/*path fallback in routes.pl. Non-SSE requests are handled
-%% by delegate_to_graphql/2, which calls handle_graphql_request/11 directly
-%% — bypassing graphql_handler and its handle_graphql_error catch block in
-%% routes.pl. Errors are mapped via graphql_error_map/4 in this plugin.
-%% See the "GraphQL Route Registration Flow"
-%% comment in routes.pl (near graphql_handler) for the full dispatch diagram.
+%% SSE/NDJSON stream route on POST /api/graphql/*path.
+%% Accept: text/event-stream → SSE subscription; application/x-ndjson →
+%% NDJSON subscription. Ordinary GraphQL POSTs are finite pipe requests and
+%% are routed before this worker in dispatch.rs. Coexists with the catch-all
+%% /api/{*path} route because matchit prioritizes static segments over
+%% wildcards. See the "GraphQL Route Registration Flow" comment in routes.pl
+%% (near graphql_handler) for the full dispatch diagram.
 %% ---------------------------------------------------------------------------
 :- multifile appserver_hooks:appserver_stream/3.
 :- multifile appserver_hooks:appserver_stream_closed/1.
@@ -654,7 +649,7 @@ register_sse_subscription_authed(Request, StreamId, Mode, System_DB, Auth,
                                                              QueryString, Auth, Response)
                     )
                 ;   execute_finite_operation_over_sse(Request, StreamId, Mode, System_DB, Auth,
-                                                      BranchPathAtom, QueryString, Response)
+                                                      BranchPathAtom, BodyString, Response)
                 )
             ;   sse_graphql_error_json("Access not authorised", "FORBIDDEN", ErrJson),
                 sse_json_response(Request, 403, ErrJson, Response)
@@ -682,13 +677,13 @@ graphql_finite_method(System_DB, Auth, BranchPathAtom, Method) :-
     ).
 
 %% execute_finite_operation_over_sse(+Request, +StreamId, +Mode, +System_DB,
-%%   +Auth, +BranchPathAtom, +QueryString, -Response) is det.
+%%   +Auth, +BranchPathAtom, +BodyString, -Response) is det.
 %%
 %% Executes a query or mutation and returns the result as a "next" event
 %% followed by a "complete" event over the SSE stream, then closes.
 %% Descriptor resolution and read access check are done by the caller.
 execute_finite_operation_over_sse(Request, StreamId, Mode, System_DB, Auth,
-                                   BranchPathAtom, QueryString, Response) :-
+                                   BranchPathAtom, BodyString, Response) :-
     graphql_finite_method(System_DB, Auth, BranchPathAtom, GraphqlMethod),
     (   get_dict(query, Request, UrlQuery),
         UrlQuery \= "",
@@ -696,11 +691,9 @@ execute_finite_operation_over_sse(Request, StreamId, Mode, System_DB, Auth,
     ->  uri_query_components(UrlQuery, Search)
     ;   Search = []
     ),
-    with_output_to(string(RequestBody),
-        json_write_dict(current_output, _{query: QueryString}, [as(string), width(0)])),
-    string_length(RequestBody, Content_Length),
+    string_length(BodyString, Content_Length),
     setup_call_cleanup(
-        open_string(RequestBody, BodyIn),
+        open_string(BodyString, BodyIn),
         (   catch(
                 (   param_value_search_optional(Search, compress_ids, boolean, true, Compress_Ids),
                     param_value_search_optional(Search, xsd, non_empty_atom, '1.1', Xsd_Raw),
@@ -1017,14 +1010,15 @@ sse_extract_branch_path(Request, BranchPath) :-
     get_dict(path, Params, BranchPath),
     BranchPath \= "".
 
-%% sse_parse_body_query(+BodyString, -QueryString) is semidet.
+%% sse_parse_body_query(+BodyInput, -QueryString) is semidet.
 %%
 %% Parses JSON body and extracts the query field. Fails on invalid JSON.
-sse_parse_body_query(BodyString, QueryString) :-
-    catch((   atom_string(BodyAtom, BodyString),
-               atom_json_dict(BodyAtom, BodyDict, [])), _, fail),
-    get_dict(query, BodyDict, QueryString),
-    QueryString \= "".
+sse_parse_body_query(BodyInput, QueryString) :-
+    (   atom(BodyInput)
+    ->  atom_string(BodyInput, BodyString)
+    ;   BodyString = BodyInput
+    ),
+    catch('$graphql':get_query_from_body(BodyString, QueryString), _, fail).
 
 graphql_payload_too_large_response(Request, Response) :-
     max_body_size(MaxBodySize),

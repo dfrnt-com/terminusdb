@@ -3561,26 +3561,21 @@ migration_handler(post,Path,Request,System_DB,Auth) :-
 %     The Rust webserver's matchit router prioritises static segments
 %     over wildcards, so this route takes precedence over the catch-all
 %     /api/*path fallback (registered in the "Fallback Path" section
-%     above, around line 125). The plugin's handler checks the
-%     Accept header: if text/event-stream, it starts an SSE subscription;
-%     otherwise it calls delegate_to_graphql/2, which calls
-%     handle_graphql_request/11 directly — bypassing graphql_handler
-%     below entirely.
+%     above, around line 125). Rust checks the Accept header before
+%     invoking the stream worker: ordinary GraphQL POSTs are dispatched
+%     through the finite pipe path and reach graphql_handler below;
+%     text/event-stream and application/x-ndjson requests enter the plugin.
 %
 %  3. Error handling (plugins/webserver_graphql_subs.pl)
-%     Because the plugin bypasses graphql_handler (and its
-%     handle_graphql_error catch block), errors thrown inside
-%     handle_graphql_request are caught by delegate_to_graphql's own
-%     catch and mapped to GraphQL error responses via graphql_error_map/4
-%     in the plugin. This is separate from plugin_error_response/2 in
-%     src/core/plugin_api/http.pl (which serves non-GraphQL plugin routes
-%     with TerminusDB api:ErrorResponse format). If you add new error
-%     terms in api_graphql.pl or capabilities.pl, you MUST add matching
-%     clauses in graphql_error_map/4 as well.
-%
-%  The graphql_handler below is only reached when the SWI HTTP server
-%  backend is used directly (not the Rust webserver). It is kept for
-%  backwards compatibility but is not the primary dispatch path.
+%     Finite operations and subscriptions inside the plugin bypass
+%     graphql_handler (and its handle_graphql_error catch block). Errors
+%     thrown inside handle_graphql_request are caught by the plugin and
+%     mapped to GraphQL error responses via graphql_error_map/4. This is
+%     separate from plugin_error_response/2 in src/core/plugin_api/http.pl
+%     (which serves non-GraphQL plugin routes with TerminusDB
+%     api:ErrorResponse format). If you add new error terms in
+%     api_graphql.pl or capabilities.pl, you MUST add matching clauses in
+%     graphql_error_map/4 and handle_graphql_error/2.
 %
 http:location(graphql,api(graphql),[]).
 :- http_handler(graphql(Path), cors_handler(Method, graphql_handler(Path), [add_payload(false),skip_authentication(true)]),
@@ -3591,34 +3586,49 @@ http:location(graphql,api(graphql),[]).
 graphql_handler(Method, Path_Atom, Request, System_DB, Auth) :-
     memberchk(input(Input), Request),
     memberchk(content_type(Content_Type), Request),
-    memberchk(content_length(Content_Length), Request),
     (   memberchk(search(Search), Request)
     ->  true
     ;   Search = []),
 
-    % GraphQL reads Input directly rather than through http_read_data/3.
-    catch((      max_body_size(MaxBodySize),
-                 (   Content_Length > MaxBodySize
-                 ->  throw(error(resource_error(max_request_size),
-                                 context(_, payload_too_large(MaxBodySize))))
-                 ;   true),
-                 param_value_search_optional(Search, compress_ids, boolean, true, Compress_Ids),
-                 param_value_search_optional(Search, xsd, non_empty_atom, '1.1', Xsd_Raw),
-                 xsd_version_param(Xsd_Raw, Xsd_Version),
-                 authenticate(System_DB, Request, Auth),
-                 with_xsd_version(Xsd_Version,
-                     handle_graphql_request(System_DB, Auth, Method, Path_Atom, Input, Response, Content_Type, Content_Length, New_Data_Version, Transaction_Meta_Data, Compress_Ids)),
-                 transaction_retry_count_from_meta_data(Transaction_Meta_Data, Transaction_Retry_Count),
-                 write_cors_headers(Request),
-                 write_data_version_header(New_Data_Version),
-                 write_transaction_retry_count_header(Transaction_Retry_Count),
-                 write('Status: 200'),nl,
-                 write('Content-Type: application/json'),nl,
-                 nl,
-                 write(Response)
+    % GraphQL needs the raw body bytes for the precision-preserving serde parser.
+    catch((      (   content_encoded(Request, Encoding)
+                 ->  http_read_compressed_memory_stream(Request, Encoding, Graphql_MemoryFile, Graphql_Input, Content_Length),
+                     Input_Ownership = memory_file(Graphql_MemoryFile)
+                 ;   Graphql_Input = Input,
+                     memberchk(content_length(Content_Length), Request),
+                     Input_Ownership = borrowed
+                 ),
+                 call_cleanup(
+                     (   max_body_size(MaxBodySize),
+                         (   Content_Length > MaxBodySize
+                         ->  throw(error(resource_error(max_request_size),
+                                         context(_, payload_too_large(MaxBodySize))))
+                         ;   true),
+                         param_value_search_optional(Search, compress_ids, boolean, true, Compress_Ids),
+                         param_value_search_optional(Search, xsd, non_empty_atom, '1.1', Xsd_Raw),
+                         xsd_version_param(Xsd_Raw, Xsd_Version),
+                         authenticate(System_DB, Request, Auth),
+                         with_xsd_version(Xsd_Version,
+                             handle_graphql_request(System_DB, Auth, Method, Path_Atom, Graphql_Input, Response, Content_Type, Content_Length, New_Data_Version, Transaction_Meta_Data, Compress_Ids)),
+                         transaction_retry_count_from_meta_data(Transaction_Meta_Data, Transaction_Retry_Count),
+                         write_cors_headers(Request),
+                         write_data_version_header(New_Data_Version),
+                         write_transaction_retry_count_header(Transaction_Retry_Count),
+                         write('Status: 200'),nl,
+                         write('Content-Type: application/json'),nl,
+                         nl,
+                         write(Response)
+                     ),
+                     close_owned_graphql_input(Input_Ownership, Graphql_Input))
           ),
           E,
           handle_graphql_error(E, Request)).
+
+close_owned_graphql_input(memory_file(MemoryFile), Stream) :-
+    !,
+    close(Stream),
+    free_memory_file(MemoryFile).
+close_owned_graphql_input(borrowed, _).
 
 handle_graphql_error(error(resource_error(max_request_size), context(_, payload_too_large(MaxBodySize))), Request) :-
     !,
@@ -3629,40 +3639,58 @@ handle_graphql_error(error(resource_error(max_request_size), context(_, payload_
                     [status(413)]).
 handle_graphql_error(error(authentication_incorrect(_Auth), _), Request) :-
     cors_reply_json(Request,
-                    json{'errors': [json{message: "Authentication incorrect"}]},
+                    json{'errors': [json{message: "Authentication incorrect", extensions: json{code: "UNAUTHENTICATED"}}]},
                     [status(401)]).
 handle_graphql_error(error(read_access_malformed_collection(Desc)), Request) :-
     resolve_absolute_string_descriptor(Path, Desc),
     format(string(Msg), "Access to ~q is not authorized",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "FORBIDDEN"}}]},
                     [status(403)]).
 handle_graphql_error(error(access_not_authorised(Auth, Action, Scope), _), Request) :-
     format(string(Msg), "Access to ~q is not authorised with action ~q and auth ~q",
            [Scope,Action,Auth]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "FORBIDDEN"}}]},
                     [status(403)]).
 handle_graphql_error(error(invalid_absolute_path(Path), _), Request) :-
     format(string(Msg), "Bad descriptor path: ~q",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
-                    [status(403)]).
+                    json{'errors': [json{message: Msg, extensions: json{code: "NOT_FOUND"}}]},
+                    [status(404)]).
 handle_graphql_error(error(unresolvable_absolute_descriptor(Desc), _), Request) :-
     resolve_absolute_string_descriptor(Path, Desc),
     format(string(Msg), "Unable to resolve an invalid absolute path for descriptor ~q",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
-                    [status(403)]).
+                    json{'errors': [json{message: Msg, extensions: json{code: "NOT_FOUND"}}]},
+                    [status(404)]).
 handle_graphql_error(error(bad_parameter_type(Param, Type, Value), _), Request) :-
     format(string(Msg), "Invalid value for parameter ~q (expected ~q): ~q",
            [Param, Type, Value]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "BAD_REQUEST"}}]},
                     [status(400)]).
+handle_graphql_error(error(unsupported_xsd_version(Version), _), Request) :-
+    format(string(Msg), "Unsupported xsd parameter value: ~q. XSD ~q canonical rendering requires enterprise edition.",
+           [Version, Version]),
+    cors_reply_json(Request,
+                    json{'errors': [json{message: Msg, extensions: json{code: "BAD_REQUEST"}}]},
+                    [status(400)]).
+handle_graphql_error(error(json_parse_error(_Line, _Column), _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Malformed JSON in request body", extensions: json{code: "BAD_REQUEST"}}]},
+                    [status(400)]).
+handle_graphql_error(error(not_a_branch_descriptor(_), _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Not a branch descriptor", extensions: json{code: "BAD_REQUEST"}}]},
+                    [status(400)]).
+handle_graphql_error(error(requires_super_user, _), Request) :-
+    cors_reply_json(Request,
+                    json{'errors': [json{message: "Super user access required", extensions: json{code: "FORBIDDEN"}}]},
+                    [status(403)]).
 handle_graphql_error(E, Request) :-
     format(string(Msg), "Unexpected error in graphql: ~q",
            [E]),
@@ -3986,6 +4014,9 @@ api_error_http_reply(API, Error, Request) :-
     ;   JSON_Final = JSON),
     
     json_http_code(JSON_Final,Status),
+    (   Error = error(resource_error(max_request_size), context(_, payload_too_large(_)))
+    ->  format('Connection: close~n')
+    ;   true),
     cors_reply_json(Request,JSON_Final,[status(Status),serialize_unknown(true)]).
 
 api_error_http_reply(API, Error, Type, Request) :-
@@ -4006,6 +4037,9 @@ api_error_http_reply(API, Error, Type, Request) :-
     ;   JSON_Final = JSON),
     
     json_http_code(JSON_Final,Status),
+    (   Error = error(resource_error(max_request_size), context(_, payload_too_large(_)))
+    ->  format('Connection: close~n')
+    ;   true),
     cors_reply_json(Request,JSON_Final,[status(Status),serialize_unknown(true)]).
 
 api_report_errors(API,Request,Goal) :-
@@ -4208,7 +4242,7 @@ cors_headers_dict(Request, Headers) :-
             'Access-Control-Allow-Origin': Origin,
             'Access-Control-Allow-Credentials': "true",
             'Access-Control-Allow-Methods': "GET, POST, PUT, DELETE, OPTIONS",
-            'Access-Control-Allow-Headers': "Authorization, Authorization-Remote, Accept, Accept-Encoding, Accept-Language, Host, Origin, Referer, Content-Type, Content-Length, Content-Range, Content-Disposition, Content-Description, X-HTTP-METHOD-OVERRIDE",
+            'Access-Control-Allow-Headers': "Authorization, Authorization-Remote, Accept, Accept-Encoding, Accept-Language, Host, Origin, Referer, Content-Type, Content-Length, Content-Encoding, Content-Range, Content-Disposition, Content-Description, X-HTTP-METHOD-OVERRIDE",
             'Access-Control-Max-Age': "1728000"
         }
     ;   Headers = _{}
@@ -4625,38 +4659,69 @@ http_read_document_stream(Stream, Request, InputFormat) :-
     ;   http_read_raw_document_stream(Stream, Request)
     ).
 
-http_read_compressed_string(Request, ContentEncoding, TextEncoding, String) :-
-    new_memory_file(CompressedFile),
-    call_cleanup(
-        (   setup_call_cleanup(
-                open_memory_file(CompressedFile, write, CompressedOutput, [type(binary), encoding(octet)]),
-                http_read_data(Request, _, [to(stream(CompressedOutput))]),
-                close(CompressedOutput)),
-            setup_call_cleanup(
-                open_memory_file(CompressedFile, read, CompressedInput, [type(binary), encoding(octet)]),
-                http_read_compressed_stream(CompressedInput, ContentEncoding, TextEncoding, String),
-                close(CompressedInput))
-        ),
-        free_memory_file(CompressedFile)).
+bounded_request_input(Request, BoundedInput, Ownership) :-
+    memberchk(input(Input), Request),
+    (   memberchk(content_length(Length), Request)
+    ->  stream_range_open(Input, BoundedInput, [size(Length)]),
+        Ownership = owned
+    ;   memberchk(transfer_encoding(chunked), Request)
+    ->  http_chunked_open(Input, BoundedInput, []),
+        Ownership = owned
+    ;   BoundedInput = Input,
+        Ownership = borrowed
+    ).
 
-http_read_compressed_stream(CompressedInput, ContentEncoding, TextEncoding, String) :-
+close_bounded_request_input(owned, Stream) :-
+    !,
+    close(Stream).
+close_bounded_request_input(borrowed, _).
+
+drain_bounded_request_input(owned, Stream) :-
+    !,
+    setup_call_cleanup(
+        open_null_stream(Null),
+        copy_stream_data(Stream, Null),
+        close(Null)).
+drain_bounded_request_input(borrowed, _).
+
+copy_compressed_stream_to_memory_file(CompressedInput, ContentEncoding, MemoryFile, Size) :-
     max_body_size(MaxBodySize),
     CopyLimit is MaxBodySize + 1,
+    setup_call_cleanup(
+        open_memory_file(MemoryFile, write, WriteStream, [type(binary), encoding(octet)]),
+        setup_call_cleanup(
+            zopen(CompressedInput, Uncompressed_Stream, [close_parent(false), format(ContentEncoding), multi_part(false)]),
+            copy_stream_data(Uncompressed_Stream, WriteStream, CopyLimit),
+            close(Uncompressed_Stream)),
+        close(WriteStream)),
+    size_memory_file(MemoryFile, Size, octet),
+    (   Size > MaxBodySize
+    ->  throw(error(resource_error(max_request_size),
+                    context(_, payload_too_large(MaxBodySize))))
+    ;   true).
+
+copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, Size) :-
+    setup_call_cleanup(
+        bounded_request_input(Request, BoundedInput, Ownership),
+        (   copy_compressed_stream_to_memory_file(BoundedInput, ContentEncoding, MemoryFile, Size),
+            drain_bounded_request_input(Ownership, BoundedInput)
+        ),
+        close_bounded_request_input(Ownership, BoundedInput)).
+
+http_read_compressed_memory_stream(Request, ContentEncoding, MemoryFile, BodyStream, Size) :-
+    new_memory_file(MemoryFile),
+    catch(( copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, Size),
+            open_memory_file(MemoryFile, read, BodyStream, [type(binary), encoding(octet)])
+          ),
+          Error,
+          (   free_memory_file(MemoryFile),
+              throw(Error))).
+
+http_read_compressed_string(Request, ContentEncoding, TextEncoding, String) :-
     new_memory_file(MemoryFile),
     call_cleanup(
-        (   setup_call_cleanup(
-                open_memory_file(MemoryFile, write, WriteStream, [type(binary), encoding(octet)]),
-                setup_call_cleanup(
-                    zopen(CompressedInput, Uncompressed_Stream, [close_parent(false), format(ContentEncoding), multi_part(false)]),
-                    copy_stream_data(Uncompressed_Stream, WriteStream, CopyLimit),
-                    close(Uncompressed_Stream)),
-                close(WriteStream)),
-            size_memory_file(MemoryFile, Size, octet),
-            (   Size > MaxBodySize
-            ->  throw(error(resource_error(max_request_size),
-                            context(_, payload_too_large(MaxBodySize))))
-            ;   memory_file_to_string(MemoryFile, String, TextEncoding)
-            )
+        (   copy_compressed_request_to_memory_file(Request, ContentEncoding, MemoryFile, _Size),
+            memory_file_to_string(MemoryFile, String, TextEncoding)
         ),
         free_memory_file(MemoryFile)).
 
