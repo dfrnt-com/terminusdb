@@ -3052,13 +3052,12 @@ async fn dispatch_stream_request(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if parts.method == axum::http::Method::POST
-        && pattern == "/api/graphql/*path"
+    let is_graphql_post =
+        parts.method == axum::http::Method::POST && pattern == "/api/graphql/*path";
+    if is_graphql_post
         && !accept.contains("text/event-stream")
         && !accept.contains("application/x-ndjson")
     {
-        // Ordinary GraphQL is a finite pipe request. The stream worker only
-        // owns SSE and NDJSON modes.
         return dispatch_request_via_pipe(
             "tdb_http_handler".to_string(),
             "rust_handler".to_string(),
@@ -3142,6 +3141,19 @@ async fn dispatch_stream_request(
             // Large body: send via input stream only, don't serialize in JSON.
             (Some(body_bytes), Vec::new())
         }
+    } else if is_graphql_post {
+        // GraphQL control bodies are finite JSON documents. Buffering them
+        // before dispatch keeps decoder failures from reaching the worker as
+        // an apparently complete input.
+        let body = body_opt.take().unwrap();
+        let body_bytes = match axum::body::to_bytes(body, *MAX_BODY_SIZE).await {
+            Ok(bytes) => bytes,
+            Err(err) if is_length_limit_error(&err) => {
+                return graphql_request_body_too_large_response(&parts.headers)
+            }
+            Err(_) => return plugin_error_response("failed to read request body"),
+        };
+        (Some(body_bytes), Vec::new())
     } else {
         (None, Vec::new())
     };
@@ -3151,9 +3163,10 @@ async fn dispatch_stream_request(
         // string into request_json — the worker reads it from the input
         // stream. For small bodies that failed to parse as NDJSON lines,
         // include the body string as fallback.
+        // GraphQL input stays byte-exact in the input stream.
         let body_str = buffered_body
             .as_ref()
-            .filter(|b| b.len() < 100_000)
+            .filter(|b| !is_graphql_post && b.len() < 100_000)
             .map(|b| String::from_utf8_lossy(b).to_string())
             .unwrap_or_default();
         json!({

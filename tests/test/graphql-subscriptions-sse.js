@@ -1,4 +1,5 @@
 const { expect } = require('chai')
+const zlib = require('zlib')
 const { Agent, db, document, optimize } = require('../lib')
 const api = require('../lib/api')
 
@@ -797,6 +798,31 @@ describe('GraphQL subscriptions over SSE', function () {
       const nextEvent = await waitForSSEEvent(res.body, e => e._eventType === 'next', 10000)
       expect(JSON.stringify(nextEvent)).to.include('_insertDocuments')
       expect(JSON.stringify(nextEvent)).to.not.include('errors')
+    })
+
+    it('should reject a truncated gzip control body before execution', async function () {
+      const auth = 'Basic ' + Buffer.from(agent.user + ':' + agent.password).toString('base64')
+      const mutationQuery = 'mutation($input: JSON!) { _insertDocuments(json: $input) }'
+      const variables = {
+        input: {
+          '@type': 'Product',
+          name: 'TruncatedGzipTest',
+        },
+      }
+      const compressed = zlib.gzipSync(JSON.stringify({ query: mutationQuery, variables }))
+      const truncated = compressed.subarray(0, compressed.length - 8)
+      const res = await fetch(sseUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+          Accept: 'text/event-stream',
+          Authorization: auth,
+        },
+        body: truncated,
+      })
+      expect(res.status).to.not.equal(200)
+      cancelBody(res)
     })
   })
 

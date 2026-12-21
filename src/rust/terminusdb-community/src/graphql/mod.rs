@@ -329,8 +329,8 @@ struct QueryOnlyRequest {
     query: Option<String>,
 }
 
-fn query_string_from_body(body: &str) -> Option<String> {
-    serde_json::from_str::<QueryOnlyRequest>(body)
+fn query_string_from_body(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<QueryOnlyRequest>(body)
         .ok()
         .and_then(|request| request.query)
         .filter(|query| !query.is_empty())
@@ -616,7 +616,7 @@ predicates! {
     #[module("$graphql")]
     semidet fn get_operation_type_from_body(_context, graphql_context_term, body_string_term, operation_type_term) {
         let type_collection: TerminusTypeCollectionInfo = graphql_context_term.get_ex()?;
-        let body: String = body_string_term.get_ex()?;
+        let body: Vec<u8> = body_string_term.get_ex()?;
 
         let query_string = match query_string_from_body(&body) {
             Some(query) => query,
@@ -633,7 +633,7 @@ predicates! {
     /// string query field.
     #[module("$graphql")]
     semidet fn get_query_from_body(_context, body_string_term, query_string_term) {
-        let body: String = body_string_term.get_ex()?;
+        let body: Vec<u8> = body_string_term.get_ex()?;
         match query_string_from_body(&body) {
             Some(query) => query_string_term.unify(query),
             None => fail(),
