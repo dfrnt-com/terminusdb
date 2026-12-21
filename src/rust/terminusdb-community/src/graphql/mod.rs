@@ -641,9 +641,8 @@ predicates! {
 
     /// get_operation_type_from_stream(+GraphqlContext, +InputStream, -OperationType)
     ///
-    /// Streaming variant of get_operation_type_from_body/3. Serde skips the
-    /// variable payload while extracting the query field, so classification
-    /// does not materialise the variables.
+    /// Serde skips the variable payload while extracting the query field,
+    /// so classification does not materialise the variables.
     #[module("$graphql")]
     semidet fn get_operation_type_from_stream(_context, graphql_context_term, input_stream_term, operation_type_term) {
         let type_collection: TerminusTypeCollectionInfo = graphql_context_term.get_ex()?;
