@@ -3594,7 +3594,7 @@ graphql_handler(Method, Path_Atom, Request, System_DB, Auth) :-
     ->  true
     ;   Search = []),
 
-    % GraphQL reads input directly rather than through http_read_data/3.
+    % GraphQL needs the raw body bytes for the precision-preserving serde parser.
     catch((      (   content_encoded(Request, Encoding)
                  ->  http_read_compressed_memory_stream(Request, Encoding, Graphql_MemoryFile, Graphql_Input, Content_Length),
                      Input_Ownership = memory_file(Graphql_MemoryFile)
