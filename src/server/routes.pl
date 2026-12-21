@@ -3577,10 +3577,6 @@ migration_handler(post,Path,Request,System_DB,Auth) :-
 %     api_graphql.pl or capabilities.pl, you MUST add matching clauses in
 %     graphql_error_map/4 and handle_graphql_error/2.
 %
-%  The graphql_handler below serves ordinary GraphQL in both backends:
-%  directly in the SWI HTTP server backend and through the finite pipe
-%  path in the Rust webserver.
-%
 http:location(graphql,api(graphql),[]).
 :- http_handler(graphql(Path), cors_handler(Method, graphql_handler(Path), [add_payload(false),skip_authentication(true)]),
                 [method(Method),
