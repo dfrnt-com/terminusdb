@@ -3643,57 +3643,57 @@ handle_graphql_error(error(resource_error(max_request_size), context(_, payload_
                     [status(413)]).
 handle_graphql_error(error(authentication_incorrect(_Auth), _), Request) :-
     cors_reply_json(Request,
-                    json{'errors': [json{message: "Authentication incorrect"}]},
+                    json{'errors': [json{message: "Authentication incorrect", extensions: json{code: "UNAUTHENTICATED"}}]},
                     [status(401)]).
 handle_graphql_error(error(read_access_malformed_collection(Desc)), Request) :-
     resolve_absolute_string_descriptor(Path, Desc),
     format(string(Msg), "Access to ~q is not authorized",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "FORBIDDEN"}}]},
                     [status(403)]).
 handle_graphql_error(error(access_not_authorised(Auth, Action, Scope), _), Request) :-
     format(string(Msg), "Access to ~q is not authorised with action ~q and auth ~q",
            [Scope,Action,Auth]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "FORBIDDEN"}}]},
                     [status(403)]).
 handle_graphql_error(error(invalid_absolute_path(Path), _), Request) :-
     format(string(Msg), "Bad descriptor path: ~q",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
-                    [status(403)]).
+                    json{'errors': [json{message: Msg, extensions: json{code: "NOT_FOUND"}}]},
+                    [status(404)]).
 handle_graphql_error(error(unresolvable_absolute_descriptor(Desc), _), Request) :-
     resolve_absolute_string_descriptor(Path, Desc),
     format(string(Msg), "Unable to resolve an invalid absolute path for descriptor ~q",
            [Path]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
-                    [status(403)]).
+                    json{'errors': [json{message: Msg, extensions: json{code: "NOT_FOUND"}}]},
+                    [status(404)]).
 handle_graphql_error(error(bad_parameter_type(Param, Type, Value), _), Request) :-
     format(string(Msg), "Invalid value for parameter ~q (expected ~q): ~q",
            [Param, Type, Value]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "BAD_REQUEST"}}]},
                     [status(400)]).
 handle_graphql_error(error(unsupported_xsd_version(Version), _), Request) :-
     format(string(Msg), "Unsupported xsd parameter value: ~q. XSD ~q canonical rendering requires enterprise edition.",
            [Version, Version]),
     cors_reply_json(Request,
-                    json{'errors': [json{message: Msg}]},
+                    json{'errors': [json{message: Msg, extensions: json{code: "BAD_REQUEST"}}]},
                     [status(400)]).
 handle_graphql_error(error(json_parse_error(_Line, _Column), _), Request) :-
     cors_reply_json(Request,
-                    json{'errors': [json{message: "Malformed JSON in request body"}]},
+                    json{'errors': [json{message: "Malformed JSON in request body", extensions: json{code: "BAD_REQUEST"}}]},
                     [status(400)]).
 handle_graphql_error(error(not_a_branch_descriptor(_), _), Request) :-
     cors_reply_json(Request,
-                    json{'errors': [json{message: "Not a branch descriptor"}]},
+                    json{'errors': [json{message: "Not a branch descriptor", extensions: json{code: "BAD_REQUEST"}}]},
                     [status(400)]).
 handle_graphql_error(error(requires_super_user, _), Request) :-
     cors_reply_json(Request,
-                    json{'errors': [json{message: "Super user access required"}]},
+                    json{'errors': [json{message: "Super user access required", extensions: json{code: "FORBIDDEN"}}]},
                     [status(403)]).
 handle_graphql_error(E, Request) :-
     format(string(Msg), "Unexpected error in graphql: ~q",
