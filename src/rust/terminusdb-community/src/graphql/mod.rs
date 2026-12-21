@@ -629,8 +629,7 @@ predicates! {
     /// get_query_from_body(+BodyString, -QueryString)
     ///
     /// Extracts the GraphQL query field without materialising the variables
-    /// payload. Fails when the body is not a JSON object with a non-empty
-    /// string query field.
+    /// payload.
     #[module("$graphql")]
     semidet fn get_query_from_body(_context, body_string_term, query_string_term) {
         let body: Vec<u8> = body_string_term.get_ex()?;
