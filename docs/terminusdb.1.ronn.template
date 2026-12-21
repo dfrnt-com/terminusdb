@@ -83,7 +83,7 @@ For example:
   Set the transaction retry count. Default is `3`.
 
   * `TERMINUSDB_MAX_BODY_SIZE`:
-  Set the maximum size in bytes for a non-streaming HTTP request body. Endpoints that decompress request bodies apply the limit after decompression. It does not limit endpoints that stream request data directly. Compressed GraphQL request bodies are not supported by the Rust server backend. The legacy SWI backend does not enforce this limit on SWI-Prolog 10. GraphQL subscriptions use the lower of this value and 1048576 bytes (1 MiB). The effective subscription limit is enforced after the request body has been read. Default is `33554432` (32 MiB).
+  Set the maximum size in bytes for a non-streaming HTTP request body. Endpoints that decompress request bodies apply the limit after decompression. It does not limit endpoints that stream request data directly. Compressed GraphQL request bodies are not supported by the Rust server backend. On SWI-Prolog 10, the legacy SWI backend enforces this limit only for compressed bodies and GraphQL requests with a declared content length. GraphQL subscriptions use the lower of this value and 1048576 bytes (1 MiB). A lower configured limit can reject a subscription while it is read; the 1 MiB subscription limit is enforced after the body has been read. Default is `33554432` (32 MiB).
 
   * `TERMINUSDB_SERVER_DB_PATH`:
   Set the location of the storage volume to be used by `terminusdb`
